@@ -14,12 +14,6 @@ GIT_REPOSITORY = http://github.com/git/git.git
 COVERAGE_REPORT = coverage.out
 COVERAGE_MODE = count
 
-# Git 2.11's curl IMAP helper uses obsolete SSL aliases with modern curl.
-# Use its built-in IMAP implementation and keep curl for HTTP transport.
-ifeq ($(GIT_VERSION),v2.11.0)
-GIT_BUILD_FLAGS = USE_CURL_FOR_IMAP_SEND=
-endif
-
 build-git:
 	@if [ -f $(GIT_DIST_PATH)/git ]; then \
 		echo "nothing to do, using cache $(GIT_DIST_PATH)"; \
@@ -28,7 +22,7 @@ build-git:
 		cd $(GIT_DIST_PATH); \
 		make configure; \
 		./configure; \
-		make all $(GIT_BUILD_FLAGS); \
+		make all; \
 	fi
 
 test:

@@ -8,7 +8,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        git: [[master, ubuntu-latest], [v2.11.0, ubuntu-latest]]
+        # Git 2.11's http.h needs the older curl SSL aliases in Ubuntu 24.04.
+        git: [[master, ubuntu-latest], [v2.11.0, ubuntu-24.04]]
 
     runs-on: ${{ matrix.git[1] }}
     env:
