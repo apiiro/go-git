@@ -75,6 +75,10 @@ type Repository struct {
 
 	r  map[string]*Remote
 	wt billy.Filesystem
+
+	// Repository format extensions are fixed at open time.
+	worktreeConfig  bool
+	preciousObjects bool
 }
 
 type InitOptions struct {
@@ -213,12 +217,13 @@ func Open(s storage.Storer, worktree billy.Filesystem) (*Repository, error) {
 		return nil, err
 	}
 
-	err = verifyExtensions(s, cfg)
+	r := newRepository(s, worktree)
+	err = r.verifyExtensions(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	return newRepository(s, worktree), nil
+	return r, nil
 }
 
 // Clone a repository into the given Storer and worktree Filesystem with the
@@ -1531,6 +1536,10 @@ func (r *Repository) Worktree() (*Worktree, error) {
 		return nil, ErrIsBareRepository
 	}
 
+	if r.worktreeConfig {
+		return nil, ErrWorktreeConfig
+	}
+
 	protectNTFS := defaultProtectNTFS()
 	protectHFS := defaultProtectHFS()
 	if cfg, err := r.Config(); err == nil {
@@ -1760,6 +1769,9 @@ type RepackConfig struct {
 }
 
 func (r *Repository) RepackObjects(cfg *RepackConfig) (err error) {
+	if r.preciousObjects {
+		return ErrPreciousObjects
+	}
 	pos, ok := r.Storer.(storer.PackedObjectStorer)
 	if !ok {
 		return ErrPackedObjectsNotSupported

@@ -7,7 +7,6 @@ import (
 
 	"github.com/go-git/go-git/v5/config"
 	cfgformat "github.com/go-git/go-git/v5/plumbing/format/config"
-	"github.com/go-git/go-git/v5/storage"
 )
 
 var (
@@ -23,6 +22,12 @@ var (
 	// ErrUnknownExtension represents when a repository has an extension
 	// which is unknown or unsupported by go-git.
 	ErrUnknownExtension = errors.New("unknown extension")
+
+	// ErrPreciousObjects prevents maintenance from discarding objects.
+	ErrPreciousObjects = errors.New("object removal disabled by extensions.preciousObjects")
+
+	// ErrWorktreeConfig prevents using a worktree without its local settings.
+	ErrWorktreeConfig = errors.New("per-worktree configuration is not supported")
 
 	// builtinExtensions defines the Git extensions that are supported by
 	// the core go-git implementation.
@@ -46,6 +51,11 @@ var (
 		// does not fetch them; reading one returns plumbing.ErrObjectNotFound,
 		// which callers tolerating missing blobs already handle.
 		"partialclone": {},
+
+		// Neither affects object reads. Open records the restrictions on
+		// worktree access and object removal for the repository handle.
+		"worktreeconfig":  {},
+		"preciousobjects": {},
 	}
 
 	// Some Git extensions were supported upstream before the introduction
@@ -83,7 +93,7 @@ func extensions(cfg *config.Config) []extension {
 	return out
 }
 
-func verifyExtensions(st storage.Storer, cfg *config.Config) error {
+func (r *Repository) verifyExtensions(cfg *config.Config) error {
 	needed := extensions(cfg)
 
 	switch cfg.Core.RepositoryFormatVersion {
@@ -112,11 +122,25 @@ func verifyExtensions(st storage.Storer, cfg *config.Config) error {
 
 		var missing []string
 		for _, ext := range needed {
-			if _, ok := builtinExtensions[ext.name]; ok {
+			if _, ok := builtinExtensions[ext.name]; !ok {
+				missing = append(missing, ext.name)
 				continue
 			}
-
-			missing = append(missing, ext.name)
+			if ext.name != "worktreeconfig" && ext.name != "preciousobjects" {
+				continue
+			}
+			switch ext.value {
+			case "", "off", "false", "no", "0":
+				continue
+			case "on", "true", "yes", "1":
+				if ext.name == "worktreeconfig" {
+					r.worktreeConfig = true
+				} else {
+					r.preciousObjects = true
+				}
+			default:
+				return fmt.Errorf("%w: invalid boolean for %s", ErrUnknownExtension, ext.name)
+			}
 		}
 
 		if len(missing) > 0 {

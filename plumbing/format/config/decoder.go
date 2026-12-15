@@ -2,6 +2,7 @@ package config
 
 import (
 	"io"
+	"strings"
 
 	"github.com/go-git/gcfg"
 )
@@ -30,6 +31,12 @@ func (d *Decoder) Decode(config *Config) error {
 			return nil
 		}
 
+		// Preserve implicit true on write. Encoding a bare key as
+		// "key =" would disable these repository protections in Git.
+		if bv && ss == "" && strings.EqualFold(s, "extensions") &&
+			(strings.EqualFold(k, "preciousObjects") || strings.EqualFold(k, "worktreeConfig")) {
+			v = "true"
+		}
 		config.AddOption(s, ss, k, v)
 		return nil
 	}

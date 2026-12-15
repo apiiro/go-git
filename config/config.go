@@ -330,9 +330,7 @@ func (c *Config) unmarshalCore() {
 		c.Core.ProtectHFS = parsed
 	}
 
-	if s.Options.Get(repositoryFormatVersionKey) == string(format.Version_1) {
-		c.Core.RepositoryFormatVersion = format.Version_1
-	}
+	c.Core.RepositoryFormatVersion = format.RepositoryFormatVersion(s.Options.Get(repositoryFormatVersionKey))
 }
 
 func (c *Config) unmarshalUser() {
@@ -474,7 +472,7 @@ func (c *Config) marshalCore() {
 func (c *Config) marshalExtensions() {
 	// Extensions are only supported on Version 1, therefore
 	// ignore them otherwise.
-	if c.Core.RepositoryFormatVersion == format.Version_1 {
+	if c.Core.RepositoryFormatVersion == format.Version_1 && c.Extensions.ObjectFormat != "" {
 		s := c.Raw.Section(extensionsSection)
 		s.SetOption(objectFormat, string(c.Extensions.ObjectFormat))
 	}

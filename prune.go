@@ -22,6 +22,9 @@ var ErrLooseObjectsNotSupported = errors.New("loose objects not supported")
 // DeleteObject deletes an object from a repository.
 // The type conveniently matches PruneHandler.
 func (r *Repository) DeleteObject(hash plumbing.Hash) error {
+	if r.preciousObjects {
+		return ErrPreciousObjects
+	}
 	los, ok := r.Storer.(storer.LooseObjectStorer)
 	if !ok {
 		return ErrLooseObjectsNotSupported
@@ -31,6 +34,9 @@ func (r *Repository) DeleteObject(hash plumbing.Hash) error {
 }
 
 func (r *Repository) Prune(opt PruneOptions) error {
+	if r.preciousObjects {
+		return ErrPreciousObjects
+	}
 	los, ok := r.Storer.(storer.LooseObjectStorer)
 	if !ok {
 		return ErrLooseObjectsNotSupported
