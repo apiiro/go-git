@@ -132,6 +132,9 @@ func TestPlainOpenRepositoryExtensions(t *testing.T) {
 
 				path := filepath.Join(dir, ".git", "config")
 				data := "[core]\nrepositoryformatversion = " + version + "\n[extensions]\n" + key + " = true\n"
+				if version == "1" {
+					data += key + " = false\n" + key + " = 2\n"
+				}
 				require.NoError(t, os.WriteFile(path, []byte(data), 0600))
 				r, err = PlainOpen(dir)
 				require.NoError(t, err)
@@ -167,6 +170,7 @@ func TestPlainOpenExtensionValidation(t *testing.T) {
 		{"future format", "2", "worktreeConfig = true", ErrUnsupportedRepositoryFormatVersion},
 		{"invalid boolean", "1", "preciousObjects = maybe", ErrUnknownExtension},
 		{"disabled", "1", "worktreeConfig = OFF\npreciousObjects = false", nil},
+		{"overridden", "1", "worktreeConfig = true\nworktreeConfig = 00\npreciousObjects = yes\npreciousObjects = no", nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()

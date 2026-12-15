@@ -3,6 +3,7 @@ package git
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/go-git/go-git/v5/config"
@@ -129,17 +130,15 @@ func (r *Repository) verifyExtensions(cfg *config.Config) error {
 			if ext.name != "worktreeconfig" && ext.name != "preciousobjects" {
 				continue
 			}
-			switch ext.value {
-			case "", "off", "false", "no", "0":
-				continue
-			case "on", "true", "yes", "1":
-				if ext.name == "worktreeconfig" {
-					r.worktreeConfig = true
-				} else {
-					r.preciousObjects = true
-				}
-			default:
-				return fmt.Errorf("%w: invalid boolean for %s", ErrUnknownExtension, ext.name)
+			enabled, err := ext.boolean()
+			if err != nil {
+				return err
+			}
+			// As with Options.Get, the last occurrence wins.
+			if ext.name == "worktreeconfig" {
+				r.worktreeConfig = enabled
+			} else {
+				r.preciousObjects = enabled
 			}
 		}
 
@@ -149,4 +148,18 @@ func (r *Repository) verifyExtensions(cfg *config.Config) error {
 	}
 
 	return nil
+}
+
+func (ext extension) boolean() (bool, error) {
+	switch ext.value {
+	case "", "off", "false", "no":
+		return false, nil
+	case "on", "true", "yes":
+		return true, nil
+	}
+	n, err := strconv.Atoi(ext.value)
+	if err != nil {
+		return false, fmt.Errorf("%w: invalid boolean for %s", ErrUnknownExtension, ext.name)
+	}
+	return n != 0, nil
 }
