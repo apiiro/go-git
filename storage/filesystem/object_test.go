@@ -6,10 +6,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-billy/v5/util"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
@@ -197,6 +199,166 @@ func (s *FsSuite) TestGetSizeOfAllObjectFiles(c *C) {
 		return nil
 	})
 	c.Assert(err, IsNil)
+}
+
+var (
+	packedOnlyObject     = plumbing.NewHash("001826371662cb1114a8707d8f9a173a1d28dafc")
+	looseOnlyObject      = plumbing.NewHash("03db8e1fbe133a480f2867aac478fd866686d69e")
+	packedAndLooseObject = plumbing.NewHash("0097821d427a3c3385898eb13b50dcbc8702b8a3")
+)
+
+func packedAndLooseFixture() billy.Filesystem {
+	return fixtures.ByTag(".git").ByTag("unpacked").ByTag("multi-packfile").One().DotGit()
+}
+
+func loosePath(h plumbing.Hash) string {
+	return "objects/" + h.String()[:2] + "/" + h.String()[2:]
+}
+
+type readRecorderFS struct {
+	billy.Filesystem
+	reads []string
+}
+
+func (f *readRecorderFS) Open(name string) (billy.File, error) {
+	f.reads = append(f.reads, "open "+filepath.ToSlash(name))
+	return f.Filesystem.Open(name)
+}
+
+func (f *readRecorderFS) ReadDir(path string) ([]os.FileInfo, error) {
+	f.reads = append(f.reads, "readdir "+filepath.ToSlash(path))
+	return f.Filesystem.ReadDir(path)
+}
+
+func (s *FsSuite) TestGetSizeInEveryStorageState(c *C) {
+	fs := packedAndLooseFixture()
+	indexed := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+	c.Assert(indexed.requireIndex(), IsNil)
+
+	for _, t := range []struct {
+		hash          plumbing.Hash
+		loose, packed bool
+		size          int64
+		err           error
+	}{
+		{packedOnlyObject, false, true, 104, nil},
+		{looseOnlyObject, true, false, 1683, nil},
+		{packedAndLooseObject, true, true, 6019, nil},
+		{plumbing.NewHash("ffffffffffffffffffffffffffffffffffffffff"), false, false, 0, plumbing.ErrObjectNotFound},
+	} {
+		_, err := fs.Stat(loosePath(t.hash))
+		c.Assert(err == nil, Equals, t.loose)
+		_, _, offset := indexed.findObjectInPackfile(t.hash)
+		c.Assert(offset != -1, Equals, t.packed)
+
+		for _, opts := range []Options{{}, {KeepDescriptors: true}, {MaxOpenDescriptors: 1}} {
+			for _, loaded := range []bool{false, true} {
+				dg := dotgit.NewWithOptions(fs, dotgit.Options{KeepDescriptors: opts.KeepDescriptors})
+				o := NewObjectStorageWithOptions(dg, cache.NewObjectLRUDefault(), opts)
+				if loaded {
+					c.Assert(o.requireIndex(), IsNil)
+				}
+
+				size, err := o.EncodedObjectSize(t.hash)
+				state := Commentf("%s %+v loaded=%t", t.hash, opts, loaded)
+				c.Assert(err, Equals, t.err, state)
+				c.Assert(size, Equals, t.size, state)
+				c.Assert(o.Close(), IsNil)
+			}
+		}
+	}
+}
+
+func (s *FsSuite) TestGetSizeOfObjectWrittenAfterIndexLoad(c *C) {
+	o := NewObjectStorage(dotgit.New(packedAndLooseFixture()), cache.NewObjectLRUDefault())
+	c.Assert(o.requireIndex(), IsNil)
+
+	obj := o.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	w, err := obj.Writer()
+	c.Assert(err, IsNil)
+	_, err = w.Write([]byte("written after the indexes"))
+	c.Assert(err, IsNil)
+	h, err := o.SetEncodedObject(obj)
+	c.Assert(err, IsNil)
+
+	size, err := o.EncodedObjectSize(h)
+	c.Assert(err, IsNil)
+	c.Assert(size, Equals, int64(25))
+}
+
+func (s *FsSuite) TestGetSizeOfPackedObjectSkipsLooseProbe(c *C) {
+	fs := &readRecorderFS{Filesystem: packedAndLooseFixture()}
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+	c.Assert(o.requireIndex(), IsNil)
+
+	for _, t := range []struct {
+		hash   plumbing.Hash
+		probed bool
+	}{
+		{packedOnlyObject, false},
+		{packedAndLooseObject, false},
+		{looseOnlyObject, true},
+	} {
+		fs.reads = nil
+		_, err := o.EncodedObjectSize(t.hash)
+		c.Assert(err, IsNil)
+		c.Assert(slices.Contains(fs.reads, "open "+loosePath(t.hash)), Equals, t.probed, Commentf("%v", fs.reads))
+	}
+}
+
+func (s *FsSuite) TestGetSizeOfLooseObjectLeavesIndexesUnloaded(c *C) {
+	fs := &readRecorderFS{Filesystem: packedAndLooseFixture()}
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+
+	for _, reindexed := range []bool{false, true} {
+		if reindexed {
+			c.Assert(o.requireIndex(), IsNil)
+			o.Reindex()
+		}
+
+		fs.reads = nil
+		_, err := o.EncodedObjectSize(looseOnlyObject)
+		c.Assert(err, IsNil)
+		c.Assert(o.index, IsNil)
+		c.Assert(fs.reads, DeepEquals, []string{"open " + loosePath(looseOnlyObject)})
+	}
+}
+
+func (s *FsSuite) TestGetSizePrecedenceForDamagedCopy(c *C) {
+	for _, t := range []struct {
+		loaded, packDamaged bool
+		size                int64
+		err                 string
+	}{
+		{true, true, 0, "EOF"},
+		{true, false, 6019, "<nil>"},
+		{false, true, 6019, "<nil>"},
+		{false, false, 0, "zlib reading error: .*"},
+	} {
+		fs := packedAndLooseFixture()
+		o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+		if t.loaded {
+			c.Assert(o.requireIndex(), IsNil)
+		}
+
+		damaged := []string{loosePath(packedAndLooseObject)}
+		if t.packDamaged {
+			var err error
+			damaged, err = util.Glob(fs, "objects/pack/*.pack")
+			c.Assert(err, IsNil)
+			c.Assert(damaged, HasLen, 2)
+		}
+		for _, path := range damaged {
+			c.Assert(fs.Remove(path), IsNil)
+			c.Assert(util.WriteFile(fs, path, []byte("corrupt"), 0o644), IsNil)
+		}
+
+		size, err := o.EncodedObjectSize(packedAndLooseObject)
+		state := Commentf("loaded=%t packDamaged=%t", t.loaded, t.packDamaged)
+		c.Assert(fmt.Sprint(err), Matches, t.err, state)
+		c.Assert(size, Equals, t.size, state)
+	}
 }
 
 func (s *FsSuite) TestGetFromPackfileMultiplePackfiles(c *C) {
