@@ -203,6 +203,7 @@ func (s *ObjectStorage) encodedObjectSizeFromUnpacked(h plumbing.Hash) (
 
 		return 0, err
 	}
+	defer f.Close()
 
 	r, err := objfile.NewReader(f)
 	if err != nil {

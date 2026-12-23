@@ -1,7 +1,10 @@
 package filesystem
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,7 +12,9 @@ import (
 	"testing"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-billy/v5/util"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
@@ -637,4 +642,88 @@ func (s *FsSuite) TestGetFromUnpackedDoesNotCacheLargeObjects(c *C) {
 	// The object should not have been cached during the load
 	_, ok = objectCache.Get(hash)
 	c.Assert(ok, Equals, false)
+}
+
+type looseSizeFS struct {
+	billy.Filesystem
+	closeErr       error
+	opened, closed int
+}
+
+func (fs *looseSizeFS) Open(name string) (billy.File, error) {
+	f, err := fs.Filesystem.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	fs.opened++
+	return &looseSizeFile{File: f, fs: fs}, nil
+}
+
+type looseSizeFile struct {
+	billy.File
+	fs *looseSizeFS
+}
+
+func (f *looseSizeFile) Close() error {
+	f.fs.closed++
+	if err := f.File.Close(); err != nil {
+		return err
+	}
+	return f.fs.closeErr
+}
+
+var looseSizeHash = plumbing.NewHash("f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f")
+
+func newLooseSizeFS(c *C, content []byte) *looseSizeFS {
+	fs := &looseSizeFS{Filesystem: memfs.New()}
+	h := looseSizeHash.String()
+	err := util.WriteFile(fs, fs.Join("objects", h[:2], h[2:]), content, 0o644)
+	c.Assert(err, IsNil)
+	return fs
+}
+
+func deflateLooseSize(c *C, raw string) []byte {
+	var b bytes.Buffer
+	w := zlib.NewWriter(&b)
+	_, err := w.Write([]byte(raw))
+	c.Assert(err, IsNil)
+	c.Assert(w.Close(), IsNil)
+	return b.Bytes()
+}
+
+func (s *FsSuite) TestLooseObjectSizeClosesFile(c *C) {
+	for _, t := range []struct {
+		name    string
+		content []byte
+		size    int64
+		err     string
+	}{
+		{"valid", deflateLooseSize(c, "blob 3\x00abc"), 3, ""},
+		{"invalid zlib header", []byte("not zlib"), 0, "zlib reading error: zlib: invalid header"},
+		{"invalid object header", deflateLooseSize(c, "bogus 3\x00abc"), 0, plumbing.ErrInvalidType.Error()},
+	} {
+		comment := Commentf("%s", t.name)
+		fs := newLooseSizeFS(c, t.content)
+		o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+
+		size, err := o.EncodedObjectSize(looseSizeHash)
+		if t.err == "" {
+			c.Check(err, IsNil, comment)
+		} else {
+			c.Check(err, ErrorMatches, t.err, comment)
+		}
+		c.Check(size, Equals, t.size, comment)
+		c.Check(fs.opened, Equals, 1, comment)
+		c.Check(fs.closed, Equals, 1, comment)
+	}
+}
+
+func (s *FsSuite) TestLooseObjectSizeIgnoresCloseError(c *C) {
+	fs := newLooseSizeFS(c, deflateLooseSize(c, "blob 3\x00abc"))
+	fs.closeErr = errors.New("close failed")
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+
+	size, err := o.EncodedObjectSize(looseSizeHash)
+	c.Assert(err, IsNil)
+	c.Assert(size, Equals, int64(3))
 }
