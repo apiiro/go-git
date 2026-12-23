@@ -8,9 +8,14 @@ import (
 	"io"
 	"testing"
 
+	"github.com/go-git/go-billy/v5/memfs"
+	"github.com/go-git/go-billy/v5/util"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/cache"
+	"github.com/go-git/go-git/v5/plumbing/format/idxfile"
 	gogitbinary "github.com/go-git/go-git/v5/utils/binary"
 )
 
@@ -59,7 +64,8 @@ func buildLinearDeltaChainPack(t *testing.T, deltaCount int) []byte {
 			offsetDeltaDistance: -1,
 		})
 	}
-	return buildTestPack(t, objects...)
+	pack, _ := buildTestPack(t, objects...)
+	return pack
 }
 
 type testPackObject struct {
@@ -71,9 +77,8 @@ type testPackObject struct {
 }
 
 // buildTestPack assembles a pack with the given objects, returning the raw
-// pack bytes. Object offsets are not exposed because the only caller does
-// not need them.
-func buildTestPack(t *testing.T, objects ...testPackObject) []byte {
+// pack bytes.
+func buildTestPack(t *testing.T, objects ...testPackObject) ([]byte, []int64) {
 	t.Helper()
 
 	var body bytes.Buffer
@@ -106,7 +111,7 @@ func buildTestPack(t *testing.T, objects ...testPackObject) []byte {
 
 	sum := sha1.Sum(body.Bytes())
 	body.Write(sum[:])
-	return body.Bytes()
+	return body.Bytes(), offsets
 }
 
 func writeTestObjectHeader(w io.ByteWriter, typ plumbing.ObjectType, size int64) {
@@ -137,4 +142,118 @@ func zlibCompress(t *testing.T, content []byte) []byte {
 	require.NoError(t, err)
 	require.NoError(t, zw.Close())
 	return compressed.Bytes()
+}
+
+func TestPackfileDoesNotCacheFailedDecode(t *testing.T) {
+	t.Parallel()
+
+	shortDelta := buildDelta(len(decodeBaseContent), len(decodeTargetContent), insertOp(decodeTargetContent[:3]))
+
+	for _, tc := range decodeCases(8, shortDelta) {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			objectCache := cache.NewObjectLRUDefault()
+			p := openTestPackfile(t, objectCache, tc)
+			hash := tc.hashes[len(tc.hashes)-1]
+
+			for range 2 {
+				_, err := p.Get(hash)
+				require.ErrorIs(t, err, tc.decodeErr)
+
+				_, cached := objectCache.Get(hash)
+				assert.False(t, cached)
+			}
+		})
+	}
+}
+
+func TestPackfileCachesDecodedObject(t *testing.T) {
+	t.Parallel()
+
+	delta := buildDelta(len(decodeBaseContent), len(decodeTargetContent), insertOp(decodeTargetContent))
+
+	for _, tc := range decodeCases(0, delta) {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			objectCache := cache.NewObjectLRUDefault()
+			p := openTestPackfile(t, objectCache, tc)
+			hash := tc.hashes[len(tc.hashes)-1]
+
+			obj, err := p.Get(hash)
+			require.NoError(t, err)
+
+			r, err := obj.Reader()
+			require.NoError(t, err)
+			content, err := io.ReadAll(r)
+			require.NoError(t, err)
+			assert.Equal(t, hash, plumbing.ComputeHash(obj.Type(), content))
+
+			cached, ok := objectCache.Get(hash)
+			require.True(t, ok)
+			assert.Same(t, obj, cached)
+		})
+	}
+}
+
+var (
+	decodeBaseContent   = []byte("base content")
+	decodeTargetContent = []byte("target")
+)
+
+type decodeCase struct {
+	name      string
+	objects   []testPackObject
+	hashes    []plumbing.Hash
+	cut       int
+	decodeErr error
+}
+
+func decodeCases(cut int, delta []byte) []decodeCase {
+	base := testPackObject{typ: plumbing.BlobObject, content: decodeBaseContent}
+	baseHash := plumbing.ComputeHash(plumbing.BlobObject, decodeBaseContent)
+	hashes := []plumbing.Hash{baseHash, plumbing.ComputeHash(plumbing.BlobObject, decodeTargetContent)}
+
+	return []decodeCase{
+		{
+			name:      "regular object",
+			objects:   []testPackObject{base},
+			hashes:    hashes[:1],
+			cut:       cut,
+			decodeErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:      "offset delta",
+			objects:   []testPackObject{base, {typ: plumbing.OFSDeltaObject, content: delta, offsetDeltaDistance: -1}},
+			hashes:    hashes,
+			decodeErr: ErrInvalidDelta,
+		},
+		{
+			name:      "reference delta",
+			objects:   []testPackObject{base, {typ: plumbing.REFDeltaObject, content: delta, reference: baseHash}},
+			hashes:    hashes,
+			decodeErr: ErrInvalidDelta,
+		},
+	}
+}
+
+func openTestPackfile(t *testing.T, objectCache cache.Object, tc decodeCase) *Packfile {
+	t.Helper()
+
+	pack, offsets := buildTestPack(t, tc.objects...)
+	writer := new(idxfile.Writer)
+	for i, hash := range tc.hashes {
+		writer.Add(hash, uint64(offsets[i]), 0)
+	}
+	require.NoError(t, writer.OnFooter(plumbing.ZeroHash))
+	index, err := writer.Index()
+	require.NoError(t, err)
+
+	fs := memfs.New()
+	require.NoError(t, util.WriteFile(fs, "test.pack", pack[:len(pack)-sha1.Size-tc.cut], 0o644))
+	file, err := fs.Open("test.pack")
+	require.NoError(t, err)
+
+	return NewPackfileWithCache(index, nil, file, objectCache, 0)
 }
