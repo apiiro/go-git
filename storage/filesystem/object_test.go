@@ -672,16 +672,6 @@ func (f *looseSizeFile) Close() error {
 	return f.fs.closeErr
 }
 
-var looseSizeHash = plumbing.NewHash("f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f")
-
-func newLooseSizeFS(c *C, content []byte) *looseSizeFS {
-	fs := &looseSizeFS{Filesystem: memfs.New()}
-	h := looseSizeHash.String()
-	err := util.WriteFile(fs, fs.Join("objects", h[:2], h[2:]), content, 0o644)
-	c.Assert(err, IsNil)
-	return fs
-}
-
 func deflateLooseSize(c *C, raw string) []byte {
 	var b bytes.Buffer
 	w := zlib.NewWriter(&b)
@@ -692,18 +682,23 @@ func deflateLooseSize(c *C, raw string) []byte {
 }
 
 func (s *FsSuite) TestLooseObjectSizeClosesFile(c *C) {
+	looseSizeHash := plumbing.NewHash("f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f")
 	for _, t := range []struct {
-		name    string
-		content []byte
-		size    int64
-		err     string
+		name     string
+		content  []byte
+		closeErr error
+		size     int64
+		err      string
 	}{
-		{"valid", deflateLooseSize(c, "blob 3\x00abc"), 3, ""},
-		{"invalid zlib header", []byte("not zlib"), 0, "zlib reading error: zlib: invalid header"},
-		{"invalid object header", deflateLooseSize(c, "bogus 3\x00abc"), 0, plumbing.ErrInvalidType.Error()},
+		{"valid", deflateLooseSize(c, "blob 3\x00abc"), nil, 3, ""},
+		{"close error", deflateLooseSize(c, "blob 3\x00abc"), errors.New("close failed"), 3, ""},
+		{"invalid zlib header", []byte("not zlib"), nil, 0, "zlib reading error: zlib: invalid header"},
+		{"invalid object header", deflateLooseSize(c, "bogus 3\x00abc"), nil, 0, plumbing.ErrInvalidType.Error()},
 	} {
 		comment := Commentf("%s", t.name)
-		fs := newLooseSizeFS(c, t.content)
+		fs := &looseSizeFS{Filesystem: memfs.New(), closeErr: t.closeErr}
+		h := looseSizeHash.String()
+		c.Assert(util.WriteFile(fs, fs.Join("objects", h[:2], h[2:]), t.content, 0o644), IsNil)
 		o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
 
 		size, err := o.EncodedObjectSize(looseSizeHash)
@@ -716,14 +711,4 @@ func (s *FsSuite) TestLooseObjectSizeClosesFile(c *C) {
 		c.Check(fs.opened, Equals, 1, comment)
 		c.Check(fs.closed, Equals, 1, comment)
 	}
-}
-
-func (s *FsSuite) TestLooseObjectSizeIgnoresCloseError(c *C) {
-	fs := newLooseSizeFS(c, deflateLooseSize(c, "blob 3\x00abc"))
-	fs.closeErr = errors.New("close failed")
-	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
-
-	size, err := o.EncodedObjectSize(looseSizeHash)
-	c.Assert(err, IsNil)
-	c.Assert(size, Equals, int64(3))
 }
