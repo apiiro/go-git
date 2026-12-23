@@ -635,6 +635,17 @@ func (s *ObjectStorage) buildPackfileIters(
 	if err != nil {
 		return nil, err
 	}
+
+	for _, h := range packs {
+		if _, ok := s.index[h]; ok {
+			continue
+		}
+
+		if err := s.loadIdxFile(h); err != nil {
+			return nil, err
+		}
+	}
+
 	return &lazyPackfilesIter{
 		hashes: packs,
 		open: func(h plumbing.Hash) (storer.EncodedObjectIter, error) {

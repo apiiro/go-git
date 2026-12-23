@@ -294,10 +294,19 @@ func (d *DotGit) objectPacks() ([]plumbing.Hash, error) {
 		return nil, err
 	}
 
+	names := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		names[f.Name()] = struct{}{}
+	}
+
 	var packs []plumbing.Hash
 	for _, f := range files {
 		n := f.Name()
 		if !strings.HasSuffix(n, packExt) || !strings.HasPrefix(n, packPrefix) {
+			continue
+		}
+
+		if _, ok := names[strings.TrimSuffix(n, packExt)+idxExt]; !ok {
 			continue
 		}
 

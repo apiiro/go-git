@@ -639,6 +639,10 @@ func (s *SuiteDotGit) TestObjectPacksExclusive(c *C) {
 }
 
 func testObjectPacks(c *C, fs billy.Filesystem, dir *DotGit, f *fixtures.Fixture) {
+	orphan, err := fs.Create("objects/pack/pack-1111111111111111111111111111111111111111.pack")
+	c.Assert(err, IsNil)
+	c.Assert(orphan.Close(), IsNil)
+
 	hashes, err := dir.ObjectPacks()
 	c.Assert(err, IsNil)
 	c.Assert(hashes, HasLen, 1)

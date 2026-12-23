@@ -3279,6 +3279,22 @@ func (s *RepositorySuite) TestRepackObjectsWithNoDelete(c *C) {
 	s.testRepackObjects(c, time.Unix(0, 1), 3)
 }
 
+func (s *RepositorySuite) TestRepackObjectsPackWithoutIdx(c *C) {
+	srcFs := fixtures.ByTag("unpacked").One().DotGit()
+	orphan := "objects/pack/pack-1111111111111111111111111111111111111111.pack"
+	file, err := srcFs.Create(orphan)
+	c.Assert(err, IsNil)
+	c.Assert(file.Close(), IsNil)
+
+	r, err := Open(filesystem.NewStorage(srcFs, cache.NewObjectLRUDefault()), srcFs)
+	c.Assert(err, IsNil)
+
+	c.Assert(r.RepackObjects(&RepackConfig{}), IsNil)
+
+	_, err = srcFs.Stat(orphan)
+	c.Assert(err, IsNil)
+}
+
 func ExecuteOnPath(c *C, path string, cmds ...string) error {
 	for _, cmd := range cmds {
 		err := executeOnPath(path, cmd)
