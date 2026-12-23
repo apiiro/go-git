@@ -637,12 +637,10 @@ func (s *ObjectStorage) buildPackfileIters(
 	}
 
 	for _, h := range packs {
-		if _, ok := s.index[h]; ok {
-			continue
-		}
-
-		if err := s.loadIdxFile(h); err != nil {
-			return nil, err
+		if _, ok := s.index[h]; !ok {
+			if err := s.loadIdxFile(h); err != nil {
+				return nil, err
+			}
 		}
 	}
 

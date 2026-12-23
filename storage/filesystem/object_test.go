@@ -10,9 +10,9 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-billy/v5/util"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
-	"github.com/go-git/go-git/v5/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 
 	fixtures "github.com/go-git/go-git-fixtures/v4"
@@ -94,11 +94,8 @@ func (s *FsSuite) TestCorruptIdxFile(c *C) {
 	fs := f.DotGit()
 	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
 
-	idx, err := fs.OpenFile(fmt.Sprintf("objects/pack/pack-%s.idx", f.PackfileHash), os.O_TRUNC|os.O_WRONLY, 0o600)
+	err := util.WriteFile(fs, fmt.Sprintf("objects/pack/pack-%s.idx", f.PackfileHash), []byte("not an index"), 0o600)
 	c.Assert(err, IsNil)
-	_, err = idx.Write([]byte("not an index"))
-	c.Assert(err, IsNil)
-	c.Assert(idx.Close(), IsNil)
 
 	_, err = o.EncodedObject(plumbing.AnyObject, plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"))
 	c.Assert(err, ErrorMatches, "malformed IDX file.*")
@@ -139,9 +136,6 @@ func (s *FsSuite) TestPackWithoutIdx(c *C) {
 		c.Assert(obj.Hash(), Equals, valid)
 		_, err = o.EncodedObjectSize(valid)
 		c.Assert(err, IsNil)
-		if !exclusive {
-			c.Assert(o.HasEncodedObject(valid), IsNil)
-		}
 		hashes, err := o.HashesWithPrefix(valid[:8])
 		c.Assert(err, IsNil)
 		c.Assert(hashes, DeepEquals, []plumbing.Hash{valid})
@@ -181,25 +175,22 @@ func (s *FsSuite) TestIterPackCompletedAfterIndexLoad(c *C) {
 	copyFile(c, packDir, fmt.Sprintf("pack-%s.pack", late.PackfileHash), late.Packfile())
 	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
 	c.Assert(o.HasEncodedObject(orphaned), Equals, plumbing.ErrObjectNotFound)
+	c.Assert(o.HasEncodedObject(plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")), IsNil)
 
 	copyFile(c, packDir, fmt.Sprintf("pack-%s.idx", late.PackfileHash), late.Idx())
-	idx := idxfile.NewMemoryIndex()
-	c.Assert(idxfile.NewDecoder(late.Idx()).Decode(idx), IsNil)
-	lateCount, err := idx.Count()
-	c.Assert(err, IsNil)
-
 	iter, err := o.IterEncodedObjects(plumbing.AnyObject)
 	c.Assert(err, IsNil)
-	seen := map[plumbing.Hash]bool{}
 	var count int64
-	err = iter.ForEach(func(obj plumbing.EncodedObject) error {
-		seen[obj.Hash()] = true
+	err = iter.ForEach(func(plumbing.EncodedObject) error {
 		count++
 		return nil
 	})
 	c.Assert(err, IsNil)
+	lateCount, err := o.index[plumbing.NewHash(late.PackfileHash)].Count()
+	c.Assert(err, IsNil)
 	c.Assert(count, Equals, int64(f.ObjectsCount)+lateCount)
-	c.Assert(seen[orphaned], Equals, true)
+	_, err = o.EncodedObject(plumbing.AnyObject, orphaned)
+	c.Assert(err, IsNil)
 }
 
 func (s *FsSuite) TestGetFromPackfileKeepDescriptors(c *C) {

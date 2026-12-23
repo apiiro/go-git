@@ -3282,9 +3282,7 @@ func (s *RepositorySuite) TestRepackObjectsWithNoDelete(c *C) {
 func (s *RepositorySuite) TestRepackObjectsPackWithoutIdx(c *C) {
 	srcFs := fixtures.ByTag("unpacked").One().DotGit()
 	orphan := "objects/pack/pack-1111111111111111111111111111111111111111.pack"
-	file, err := srcFs.Create(orphan)
-	c.Assert(err, IsNil)
-	c.Assert(file.Close(), IsNil)
+	c.Assert(util.WriteFile(srcFs, orphan, nil, 0o666), IsNil)
 
 	r, err := Open(filesystem.NewStorage(srcFs, cache.NewObjectLRUDefault()), srcFs)
 	c.Assert(err, IsNil)
