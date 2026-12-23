@@ -333,7 +333,11 @@ func (s *ObjectStorage) EncodedObjectSize(h plumbing.Hash) (
 		}
 	}
 
-	return size, err
+	if err != nil {
+		return 0, err
+	}
+
+	return size, nil
 }
 
 // EncodedObject returns the object with the given hash, by searching for it in

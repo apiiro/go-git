@@ -1,6 +1,8 @@
 package filesystem
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"github.com/go-git/go-billy/v5/util"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
+	"github.com/go-git/go-git/v5/plumbing/format/objfile"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 
 	fixtures "github.com/go-git/go-git-fixtures/v4"
@@ -273,11 +276,9 @@ func (s *FsSuite) TestGetSizeOfObjectWrittenAfterIndexLoad(c *C) {
 	o := NewObjectStorage(dotgit.New(packedAndLooseFixture()), cache.NewObjectLRUDefault())
 	c.Assert(o.requireIndex(), IsNil)
 
-	obj := o.NewEncodedObject()
+	obj := &plumbing.MemoryObject{}
 	obj.SetType(plumbing.BlobObject)
-	w, err := obj.Writer()
-	c.Assert(err, IsNil)
-	_, err = w.Write([]byte("written after the indexes"))
+	_, err := obj.Write([]byte("written after the indexes"))
 	c.Assert(err, IsNil)
 	h, err := o.SetEncodedObject(obj)
 	c.Assert(err, IsNil)
@@ -292,18 +293,15 @@ func (s *FsSuite) TestGetSizeOfPackedObjectSkipsLooseProbe(c *C) {
 	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
 	c.Assert(o.requireIndex(), IsNil)
 
-	for _, t := range []struct {
-		hash   plumbing.Hash
-		probed bool
-	}{
-		{packedOnlyObject, false},
-		{packedAndLooseObject, false},
-		{looseOnlyObject, true},
+	for h, probed := range map[plumbing.Hash]bool{
+		packedOnlyObject:     false,
+		packedAndLooseObject: false,
+		looseOnlyObject:      true,
 	} {
 		fs.reads = nil
-		_, err := o.EncodedObjectSize(t.hash)
+		_, err := o.EncodedObjectSize(h)
 		c.Assert(err, IsNil)
-		c.Assert(slices.Contains(fs.reads, "open "+loosePath(t.hash)), Equals, t.probed, Commentf("%v", fs.reads))
+		c.Assert(slices.Contains(fs.reads, "open "+loosePath(h)), Equals, probed, Commentf("%v", fs.reads))
 	}
 }
 
@@ -358,6 +356,47 @@ func (s *FsSuite) TestGetSizePrecedenceForDamagedCopy(c *C) {
 		state := Commentf("loaded=%t packDamaged=%t", t.loaded, t.packDamaged)
 		c.Assert(fmt.Sprint(err), Matches, t.err, state)
 		c.Assert(size, Equals, t.size, state)
+	}
+}
+
+func (s *FsSuite) TestGetSizeOfObjectWhosePackWasDeleted(c *C) {
+	fs := packedAndLooseFixture()
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+	c.Assert(o.requireIndex(), IsNil)
+
+	pack, _, _ := o.findObjectInPackfile(packedAndLooseObject)
+	c.Assert(fs.Remove("objects/pack/pack-"+pack.String()+".pack"), IsNil)
+
+	size, err := o.EncodedObjectSize(packedAndLooseObject)
+	c.Assert(err, Equals, dotgit.ErrPackfileNotFound)
+	c.Assert(size, Equals, int64(0))
+
+	o.Reindex()
+	size, err = o.EncodedObjectSize(packedAndLooseObject)
+	c.Assert(err, IsNil)
+	c.Assert(size, Equals, int64(6019))
+}
+
+func (s *FsSuite) TestGetSizeOfOverflowingLooseHeader(c *C) {
+	var data bytes.Buffer
+	w := zlib.NewWriter(&data)
+	_, err := w.Write([]byte("blob 99999999999999999999999\x00"))
+	c.Assert(err, IsNil)
+	c.Assert(w.Close(), IsNil)
+
+	for _, loaded := range []bool{false, true} {
+		fs := packedAndLooseFixture()
+		c.Assert(fs.Remove(loosePath(looseOnlyObject)), IsNil)
+		c.Assert(util.WriteFile(fs, loosePath(looseOnlyObject), data.Bytes(), 0o644), IsNil)
+		o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+		if loaded {
+			c.Assert(o.requireIndex(), IsNil)
+		}
+
+		size, err := o.EncodedObjectSize(looseOnlyObject)
+		state := Commentf("loaded=%t", loaded)
+		c.Assert(err, Equals, objfile.ErrHeader, state)
+		c.Assert(size, Equals, int64(0), state)
 	}
 }
 
