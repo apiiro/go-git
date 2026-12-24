@@ -375,10 +375,12 @@ func (p *Packfile) fillRegularObjectContent(obj plumbing.EncodedObject) (err err
 
 	defer ioutil.CheckClose(w, &err)
 
-	_, _, err = p.s.NextObject(w)
+	if _, _, err = p.s.NextObject(w); err != nil {
+		return err
+	}
 	p.cachePut(obj)
 
-	return err
+	return nil
 }
 
 // readDelta reads the pending delta object's data into a new slice rather than a pooled
@@ -431,10 +433,12 @@ func (p *Packfile) fillREFDeltaObjectContentWithDelta(obj plumbing.EncodedObject
 	}
 
 	obj.SetType(base.Type())
-	err = ApplyDelta(obj, base, delta)
+	if err = ApplyDelta(obj, base, delta); err != nil {
+		return err
+	}
 	p.cachePut(obj)
 
-	return err
+	return nil
 }
 
 func (p *Packfile) fillOFSDeltaObjectContent(obj plumbing.EncodedObject, offset int64) error {
@@ -472,10 +476,12 @@ func (p *Packfile) fillOFSDeltaObjectContentWithDelta(obj plumbing.EncodedObject
 	}
 
 	obj.SetType(base.Type())
-	err = ApplyDelta(obj, base, delta)
+	if err = ApplyDelta(obj, base, delta); err != nil {
+		return err
+	}
 	p.cachePut(obj)
 
-	return err
+	return nil
 }
 
 func (p *Packfile) cacheGet(h plumbing.Hash) (plumbing.EncodedObject, bool) {
