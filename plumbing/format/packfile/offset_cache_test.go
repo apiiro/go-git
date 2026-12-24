@@ -314,20 +314,18 @@ func TestReadByHashMatchesBuiltContent(t *testing.T) {
 			}
 
 			t.Run(fmt.Sprintf("packfile/%s/%s", name, order), func(t *testing.T) {
-				objects := cache.NewObjectLRUDefault()
-				p := packfile.NewPackfileWithCache(
-					indexOf(t, chain.pack, chain.hashes), nil, packOnDisk(t, memfs.New(), chain.pack), objects, 0)
+				counter := newSeekCounter(memfs.New())
+				p := packfile.NewPackfileWithCache(indexOf(t, chain.pack, chain.hashes), nil,
+					packOnDisk(t, counter, chain.pack), cache.NewObjectLRUDefault(), 0)
 				for range 2 {
 					for _, i := range sequence {
 						obj, err := p.Get(chain.hashes[i])
 						require.NoError(t, err)
 						requireObject(t, obj, plumbing.BlobObject, chain.links[i].Content)
 						require.IsType(t, &plumbing.MemoryObject{}, obj)
-						cached, ok := objects.Get(chain.hashes[i])
-						require.True(t, ok)
-						require.Same(t, obj, cached)
 					}
 				}
+				counter.requireOneDecodeEach(t, packfile.EntryOffsets(t, chain.pack))
 			})
 		}
 	}
@@ -393,7 +391,7 @@ func TestObjectCacheOnlyHoldsContentHashes(t *testing.T) {
 		require.Equal(t, plumbing.ComputeHash(put.Type(), readAll(t, put)), put.Hash())
 		keys = append(keys, put.Hash())
 	}
-	require.ElementsMatch(t, []plumbing.Hash{chain.hashes[1], chain.hashes[2], chain.hashes[3]}, keys)
+	require.ElementsMatch(t, []plumbing.Hash{chain.hashes[1], chain.hashes[3]}, keys)
 }
 
 func TestDeltaChainIsDecodedOnce(t *testing.T) {
@@ -475,13 +473,14 @@ func TestFSObjectReaderReusesAnEntryDecodedAsBase(t *testing.T) {
 	for _, threshold := range []int64{0, 1} {
 		t.Run(fmt.Sprintf("threshold %d", threshold), func(t *testing.T) {
 			counter := newSeekCounter(storedPack(t, chain.pack))
-			storage := filesystem.NewStorageWithOptions(counter, cache.NewObjectLRUDefault(),
+			objects := cache.NewObjectLRUDefault()
+			storage := filesystem.NewStorageWithOptions(counter, objects,
 				filesystem.Options{LargeObjectThreshold: threshold})
 
 			base, err := storage.EncodedObject(plumbing.AnyObject, chain.hashes[0])
 			require.NoError(t, err)
 			require.IsType(t, &packfile.FSObject{}, base)
-			top, err := storage.EncodedObject(plumbing.AnyObject, chain.hashes[1])
+			top, err := filesystem.NewStorage(counter, objects).EncodedObject(plumbing.AnyObject, chain.hashes[1])
 			require.NoError(t, err)
 			requireObject(t, top, plumbing.BlobObject, chain.links[1].Content)
 
@@ -692,8 +691,33 @@ func TestBaseReadByHashStaysCachedByOffset(t *testing.T) {
 		packfile.ChainLink{Type: plumbing.BlobObject, Content: bytes.Repeat([]byte("y"), size)})...)
 
 	counter := newSeekCounter(storedPack(t, chain.pack))
-	storage := filesystem.NewStorage(counter, cache.NewObjectLRU(cache.FileSize(2*size)))
+	storage := filesystem.NewStorage(counter, cache.NewObjectLRU(cache.FileSize(4*size)))
 	for _, i := range []int{base, leaf + 1, base, leaf + 2, base, leaf} {
+		obj, err := storage.EncodedObject(plumbing.AnyObject, chain.hashes[i])
+		require.NoError(t, err)
+		requireObject(t, obj, plumbing.BlobObject, chain.links[i].Content)
+	}
+	counter.requireOneDecodeEach(t, packfile.EntryOffsets(t, chain.pack))
+}
+
+func TestBaseLargerThanHalfTheCacheIsDecodedOnce(t *testing.T) {
+	base := bytes.Repeat([]byte("base of three children\n"), 400)[:8*1024]
+	links := []packfile.ChainLink{{Type: plumbing.BlobObject, Content: base}}
+	for i := range 3 {
+		child := base[:100+i]
+		links = append(links, packfile.ChainLink{
+			Type:    plumbing.OFSDeltaObject,
+			Content: child,
+			Delta:   packfile.DiffDelta(base, child),
+		})
+		offsets := packfile.EntryOffsets(t, packfile.BuildChainPack(t, links...))
+		links[len(links)-1].Distance = offsets[len(offsets)-1] - offsets[0]
+	}
+	chain := buildBlobChain(t, links...)
+
+	counter := newSeekCounter(storedPack(t, chain.pack))
+	storage := filesystem.NewStorage(counter, cache.NewObjectLRU(12*cache.KiByte))
+	for _, i := range []int{0, 1, 0, 2, 0, 3} {
 		obj, err := storage.EncodedObject(plumbing.AnyObject, chain.hashes[i])
 		require.NoError(t, err)
 		requireObject(t, obj, plumbing.BlobObject, chain.links[i].Content)

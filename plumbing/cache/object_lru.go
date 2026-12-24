@@ -12,15 +12,10 @@ import (
 type ObjectLRU struct {
 	MaxSize FileSize
 
-	lruList
-	byOffset lruList
-	mut      sync.Mutex
-}
-
-type lruList struct {
 	actualSize FileSize
 	ll         *list.List
 	cache      map[interface{}]*list.Element
+	mut        sync.Mutex
 }
 
 type lruEntry struct {
@@ -33,9 +28,8 @@ type packOffset struct {
 	offset int64
 }
 
-// NewObjectLRU creates a new ObjectLRU with the given maximum size. Objects
-// cached by hash and objects cached by offset are each kept within the maximum
-// size.
+// NewObjectLRU creates a new ObjectLRU with the given maximum size. The maximum
+// size will never be exceeded.
 func NewObjectLRU(maxSize FileSize) *ObjectLRU {
 	return &ObjectLRU{MaxSize: maxSize}
 }
@@ -57,7 +51,7 @@ func (c *ObjectLRU) Put(obj plumbing.EncodedObject) {
 		return
 	}
 
-	c.put(c.MaxSize, 1000, obj.Hash(), obj)
+	c.put(obj.Hash(), obj)
 }
 
 func (c *ObjectLRU) PutByOffset(pack plumbing.Hash, offset int64, obj plumbing.EncodedObject) {
@@ -68,42 +62,42 @@ func (c *ObjectLRU) PutByOffset(pack plumbing.Hash, offset int64, obj plumbing.E
 		return
 	}
 
-	c.byOffset.put(c.MaxSize, 0, packOffset{pack, offset}, obj)
+	c.put(packOffset{pack, offset}, obj)
 }
 
-func (l *lruList) put(maxSize FileSize, sizeHint int, key interface{}, obj plumbing.EncodedObject) {
-	if l.cache == nil {
-		l.actualSize = 0
-		l.cache = make(map[interface{}]*list.Element, sizeHint)
-		l.ll = list.New()
+func (c *ObjectLRU) put(key interface{}, obj plumbing.EncodedObject) {
+	if c.cache == nil {
+		c.actualSize = 0
+		c.cache = make(map[interface{}]*list.Element, 1000)
+		c.ll = list.New()
 	}
 
 	objSize := FileSize(obj.Size())
-	if ee, ok := l.cache[key]; ok {
+	if ee, ok := c.cache[key]; ok {
 		oldObj := ee.Value.(lruEntry).obj
 		// in this case objSize is a delta: new size - old size
 		objSize -= FileSize(oldObj.Size())
-		l.ll.MoveToFront(ee)
+		c.ll.MoveToFront(ee)
 		ee.Value = lruEntry{key, obj}
 	} else {
-		ee := l.ll.PushFront(lruEntry{key, obj})
-		l.cache[key] = ee
+		ee := c.ll.PushFront(lruEntry{key, obj})
+		c.cache[key] = ee
 	}
 
-	l.actualSize += objSize
-	for l.actualSize > maxSize {
-		last := l.ll.Back()
+	c.actualSize += objSize
+	for c.actualSize > c.MaxSize {
+		last := c.ll.Back()
 		if last == nil {
-			l.actualSize = 0
+			c.actualSize = 0
 			break
 		}
 
 		lastEntry := last.Value.(lruEntry)
 		lastSize := FileSize(lastEntry.obj.Size())
 
-		l.ll.Remove(last)
-		delete(l.cache, lastEntry.key)
-		l.actualSize -= lastSize
+		c.ll.Remove(last)
+		delete(c.cache, lastEntry.key)
+		c.actualSize -= lastSize
 	}
 }
 
@@ -120,16 +114,16 @@ func (c *ObjectLRU) GetByOffset(pack plumbing.Hash, offset int64) (plumbing.Enco
 	c.mut.Lock()
 	defer c.mut.Unlock()
 
-	return c.byOffset.get(packOffset{pack, offset})
+	return c.get(packOffset{pack, offset})
 }
 
-func (l *lruList) get(key interface{}) (plumbing.EncodedObject, bool) {
-	ee, ok := l.cache[key]
+func (c *ObjectLRU) get(key interface{}) (plumbing.EncodedObject, bool) {
+	ee, ok := c.cache[key]
 	if !ok {
 		return nil, false
 	}
 
-	l.ll.MoveToFront(ee)
+	c.ll.MoveToFront(ee)
 	return ee.Value.(lruEntry).obj, true
 }
 
@@ -138,6 +132,7 @@ func (c *ObjectLRU) Clear() {
 	c.mut.Lock()
 	defer c.mut.Unlock()
 
-	c.lruList = lruList{}
-	c.byOffset = lruList{}
+	c.ll = nil
+	c.cache = nil
+	c.actualSize = 0
 }

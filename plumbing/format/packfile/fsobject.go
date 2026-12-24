@@ -50,14 +50,10 @@ func NewFSObject(
 
 // Reader implements the plumbing.EncodedObject interface.
 func (o *FSObject) Reader() (io.ReadCloser, error) {
-	obj, ok := o.cache.Get(o.hash)
-	if ok && obj != o {
-		reader, err := obj.Reader()
-		if err != nil {
-			return nil, err
+	if !o.hash.IsZero() {
+		if obj, ok := o.cache.Get(o.hash); ok && obj != o {
+			return obj.Reader()
 		}
-
-		return reader, nil
 	}
 
 	f, err := o.fs.Open(o.path)

@@ -229,6 +229,21 @@ func (p *Packfile) baseAtOffset(offset int64) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
+	if p.fs != nil && p.deltaBaseCache != nil && p.largeObjectThreshold > 0 && !h.Type.IsDelta() &&
+		h.Length > max(smallObjectThreshold, p.largeObjectThreshold) {
+		return NewFSObject(
+			plumbing.ZeroHash,
+			h.Type,
+			h.Offset,
+			h.Length,
+			p.Index,
+			p.fs,
+			p.file.Name(),
+			p.deltaBaseCache,
+			p.largeObjectThreshold,
+		), nil
+	}
+
 	return p.getNextMemoryObject(h, plumbing.ZeroHash)
 }
 
@@ -258,7 +273,6 @@ func (p *Packfile) cachedByOffset(offset int64, hash plumbing.Hash) (plumbing.En
 
 	obj := base.MemoryObject
 	obj.SetHash(hash)
-	p.cachePut(&obj)
 
 	return &obj, true
 }

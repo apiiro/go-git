@@ -45,7 +45,7 @@ func TestOffsetEntriesAreBoundedAndEvictLeastRecentlyUsed(t *testing.T) {
 }
 
 func TestOffsetEntriesAreSeparatePerPackAndFromHashEntries(t *testing.T) {
-	c := NewObjectLRU(2 * Byte)
+	c := NewObjectLRU(4 * Byte)
 	first, other := sizedObject(Byte), sizedObject(Byte)
 	hashed := newObject("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2*Byte)
 
@@ -57,6 +57,40 @@ func TestOffsetEntriesAreSeparatePerPackAndFromHashEntries(t *testing.T) {
 	requireKept(t, c, otherPack, 1, other)
 	_, ok := c.Get(hashed.Hash())
 	require.True(t, ok)
+}
+
+func TestHashAndOffsetEntriesShareTheSizeBudget(t *testing.T) {
+	c := NewObjectLRU(2 * Byte)
+	hashed := newObject("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Byte)
+
+	retrievable := func() (hashKept bool, offsets []int64) {
+		var total FileSize
+		if obj, ok := c.Get(hashed.Hash()); ok {
+			hashKept, total = true, total+FileSize(obj.Size())
+		}
+		for _, offset := range []int64{1, 2, 3} {
+			if obj, ok := c.GetByOffset(firstPack, offset); ok {
+				offsets, total = append(offsets, offset), total+FileSize(obj.Size())
+			}
+		}
+		require.LessOrEqual(t, total, c.MaxSize)
+
+		return hashKept, offsets
+	}
+
+	c.PutByOffset(firstPack, 1, sizedObject(Byte))
+	c.PutByOffset(firstPack, 2, sizedObject(Byte))
+	c.Put(hashed)
+
+	hashKept, offsets := retrievable()
+	require.True(t, hashKept)
+	require.Equal(t, []int64{2}, offsets)
+
+	c.PutByOffset(firstPack, 3, sizedObject(Byte))
+
+	hashKept, offsets = retrievable()
+	require.False(t, hashKept)
+	require.Equal(t, []int64{2, 3}, offsets)
 }
 
 func TestClearEmptiesOffsetEntries(t *testing.T) {
