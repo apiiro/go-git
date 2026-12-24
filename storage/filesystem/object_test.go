@@ -638,3 +638,44 @@ func (s *FsSuite) TestGetFromUnpackedDoesNotCacheLargeObjects(c *C) {
 	_, ok = objectCache.Get(hash)
 	c.Assert(ok, Equals, false)
 }
+
+func (s *FsSuite) TestGetFromUnpackedDoesNotCacheFailedRead(c *C) {
+	hash := plumbing.NewHash("11ecaeef3be17f1bcd9846e8d1a276eda7b3ae79")
+	path := "objects/11/ecaeef3be17f1bcd9846e8d1a276eda7b3ae79"
+
+	for _, loaded := range []bool{false, true} {
+		fs := fixtures.ByTag(".git").ByTag("unpacked").One().DotGit()
+
+		f, err := fs.Open(path)
+		c.Assert(err, IsNil)
+		content, err := io.ReadAll(f)
+		c.Assert(err, IsNil)
+		c.Assert(f.Close(), IsNil)
+
+		content[len(content)-1] ^= 0xff
+
+		c.Assert(fs.Remove(path), IsNil)
+		f, err = fs.Create(path)
+		c.Assert(err, IsNil)
+		_, err = f.Write(content)
+		c.Assert(err, IsNil)
+		c.Assert(f.Close(), IsNil)
+
+		objectCache := cache.NewObjectLRUDefault()
+		objectStorage := NewObjectStorage(dotgit.New(fs), objectCache)
+		if loaded {
+			c.Assert(objectStorage.requireIndex(), IsNil)
+		}
+
+		for read := 1; read <= 2; read++ {
+			comment := Commentf("loaded=%t read=%d", loaded, read)
+
+			obj, err := objectStorage.EncodedObject(plumbing.AnyObject, hash)
+			c.Assert(err, ErrorMatches, "zlib: invalid checksum", comment)
+			c.Assert(obj, IsNil, comment)
+
+			_, ok := objectCache.Get(hash)
+			c.Assert(ok, Equals, false, comment)
+		}
+	}
+}
