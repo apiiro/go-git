@@ -39,7 +39,8 @@ func BuildChainPack(t *testing.T, links ...ChainLink) []byte {
 		objects = append(objects, object)
 	}
 
-	return buildTestPack(t, objects...)
+	pack, _ := buildTestPack(t, objects...)
+	return pack
 }
 
 func EntryOffsets(t *testing.T, pack []byte) []int64 {
