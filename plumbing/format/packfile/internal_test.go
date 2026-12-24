@@ -149,7 +149,7 @@ func TestPackfileDoesNotCacheFailedDecode(t *testing.T) {
 
 	shortDelta := buildDelta(len(decodeBaseContent), len(decodeTargetContent), insertOp(decodeTargetContent[:3]))
 
-	for _, tc := range decodeCases(8, shortDelta) {
+	for _, tc := range append(decodeCases(8, shortDelta), unreadableBaseCases()...) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -238,6 +238,29 @@ func decodeCases(cut int, delta []byte) []decodeCase {
 	}
 }
 
+func unreadableBaseCases() []decodeCase {
+	content := make([]byte, smallObjectThreshold+2)
+	base := testPackObject{typ: plumbing.BlobObject, content: content, declaredSize: smallObjectThreshold + 1}
+	baseHash := plumbing.ComputeHash(plumbing.BlobObject, content)
+	delta := buildDelta(smallObjectThreshold+1, len(decodeTargetContent), insertOp(decodeTargetContent))
+	hashes := []plumbing.Hash{baseHash, plumbing.ComputeHash(plumbing.BlobObject, decodeTargetContent)}
+
+	return []decodeCase{
+		{
+			name:      "offset delta with unreadable base",
+			objects:   []testPackObject{base, {typ: plumbing.OFSDeltaObject, content: delta, offsetDeltaDistance: -1}},
+			hashes:    hashes,
+			decodeErr: ErrInflatedSizeMismatch,
+		},
+		{
+			name:      "reference delta with unreadable base",
+			objects:   []testPackObject{base, {typ: plumbing.REFDeltaObject, content: delta, reference: baseHash}},
+			hashes:    hashes,
+			decodeErr: ErrInflatedSizeMismatch,
+		},
+	}
+}
+
 func openTestPackfile(t *testing.T, objectCache cache.Object, tc decodeCase) *Packfile {
 	t.Helper()
 
@@ -255,5 +278,5 @@ func openTestPackfile(t *testing.T, objectCache cache.Object, tc decodeCase) *Pa
 	file, err := fs.Open("test.pack")
 	require.NoError(t, err)
 
-	return NewPackfileWithCache(index, nil, file, objectCache, 0)
+	return NewPackfileWithCache(index, fs, file, objectCache, smallObjectThreshold)
 }
