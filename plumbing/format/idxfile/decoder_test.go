@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -138,6 +139,32 @@ func BenchmarkDecode(b *testing.B) {
 	}
 }
 
+func BenchmarkDecodeLarge(b *testing.B) {
+	const objects = 1_750_000
+
+	w := new(Writer)
+	require.NoError(b, w.OnHeader(objects))
+
+	src := rand.NewChaCha8([32]byte{})
+	for i := range objects {
+		var h plumbing.Hash
+		src.Read(h[:])
+		w.Add(h, uint64(i), uint32(i))
+	}
+	require.NoError(b, w.OnFooter(plumbing.ZeroHash))
+
+	index, err := w.Index()
+	require.NoError(b, err)
+
+	var buf bytes.Buffer
+	_, err = NewEncoder(&buf).Encode(index)
+	require.NoError(b, err)
+
+	for b.Loop() {
+		require.NoError(b, NewDecoder(fromBytes(buf.Bytes())).Decode(new(MemoryIndex)))
+	}
+}
+
 func TestDecodeErrors(t *testing.T) {
 	t.Parallel()
 
@@ -240,6 +267,16 @@ func TestDecodeErrors(t *testing.T) {
 				copy(corrupted, validIdx)
 				// Flip the last byte of the idx checksum.
 				corrupted[len(corrupted)-1] ^= 0xff
+				return corrupted
+			},
+			wantErr:         ErrMalformedIdxFile,
+			wantErrContains: "checksum mismatch",
+		},
+		{
+			name: "body checksum mismatch",
+			input: func() []byte {
+				corrupted := bytes.Clone(validIdx)
+				corrupted[len(idxV2Header())+len(writeFanout(0, nil))] ^= 0xff
 				return corrupted
 			},
 			wantErr:         ErrMalformedIdxFile,

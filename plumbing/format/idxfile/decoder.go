@@ -3,6 +3,8 @@ package idxfile
 import (
 	"bytes"
 	"crypto"
+	"crypto/fips140"
+	"crypto/sha1"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -65,7 +67,10 @@ type Decoder struct {
 
 // NewDecoder builds a new idx stream decoder, that reads from r.
 func NewDecoder(r io.Reader) *Decoder {
-	h := hash.New(crypto.SHA1)
+	var h hash.Hash = sha1.New()
+	if fips140.Enforced() {
+		h = hash.New(crypto.SHA1)
+	}
 	tr := io.TeeReader(r, h)
 	return &Decoder{tr, r, h}
 }
