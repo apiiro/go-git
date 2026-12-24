@@ -294,11 +294,13 @@ func (s *ObjectStorage) encodedObjectSizeFromPackfile(h plumbing.Hash) (
 	}
 
 	idx := s.index[pack]
-	if obj, ok := s.objectCache.Get(h); ok {
-		return obj.Size(), nil
-	}
-	if obj, ok := s.objectCache.GetByOffset(pack, offset); ok {
-		return obj.Size(), nil
+	if s.objectCache != nil {
+		if obj, ok := s.objectCache.Get(h); ok {
+			return obj.Size(), nil
+		}
+		if obj, ok := s.objectCache.GetByOffset(pack, offset); ok {
+			return obj.Size(), nil
+		}
 	}
 
 	p, err := s.packfile(idx, pack)
@@ -318,14 +320,23 @@ func (s *ObjectStorage) encodedObjectSizeFromPackfile(h plumbing.Hash) (
 func (s *ObjectStorage) EncodedObjectSize(h plumbing.Hash) (
 	size int64, err error,
 ) {
-	size, err = s.encodedObjectSizeFromUnpacked(h)
-	if err != nil && err != plumbing.ErrObjectNotFound {
-		return 0, err
-	} else if err == nil {
-		return size, nil
+	if s.index != nil {
+		size, err = s.encodedObjectSizeFromPackfile(h)
+		if err == plumbing.ErrObjectNotFound {
+			size, err = s.encodedObjectSizeFromUnpacked(h)
+		}
+	} else {
+		size, err = s.encodedObjectSizeFromUnpacked(h)
+		if err == plumbing.ErrObjectNotFound {
+			size, err = s.encodedObjectSizeFromPackfile(h)
+		}
 	}
 
-	return s.encodedObjectSizeFromPackfile(h)
+	if err != nil {
+		return 0, err
+	}
+
+	return size, nil
 }
 
 // EncodedObject returns the object with the given hash, by searching for it in
