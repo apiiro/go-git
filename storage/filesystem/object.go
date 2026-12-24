@@ -295,7 +295,7 @@ func (s *ObjectStorage) encodedObjectSizeFromPackfile(h plumbing.Hash) (
 
 	idx := s.index[pack]
 	hash, err := idx.FindHash(offset)
-	if err == nil {
+	if err == nil && s.objectCache != nil {
 		obj, ok := s.objectCache.Get(hash)
 		if ok {
 			return obj.Size(), nil

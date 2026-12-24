@@ -272,6 +272,28 @@ func (s *FsSuite) TestGetSizeInEveryStorageState(c *C) {
 	}
 }
 
+func (s *FsSuite) TestGetSizeWithoutObjectCache(c *C) {
+	fs := packedAndLooseFixture()
+
+	for _, loaded := range []bool{false, true} {
+		for h, expected := range map[plumbing.Hash]int64{
+			packedOnlyObject:     104,
+			looseOnlyObject:      1683,
+			packedAndLooseObject: 6019,
+		} {
+			o := NewObjectStorage(dotgit.New(fs), nil)
+			if loaded {
+				c.Assert(o.requireIndex(), IsNil)
+			}
+
+			size, err := o.EncodedObjectSize(h)
+			state := Commentf("%s loaded=%t", h, loaded)
+			c.Assert(err, IsNil, state)
+			c.Assert(size, Equals, expected, state)
+		}
+	}
+}
+
 func (s *FsSuite) TestGetSizeOfObjectWrittenAfterIndexLoad(c *C) {
 	o := NewObjectStorage(dotgit.New(packedAndLooseFixture()), cache.NewObjectLRUDefault())
 	c.Assert(o.requireIndex(), IsNil)
