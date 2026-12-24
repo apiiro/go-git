@@ -186,11 +186,25 @@ func (s *FsSuite) TestIterPackCompletedAfterIndexLoad(c *C) {
 		return nil
 	})
 	c.Assert(err, IsNil)
+	_, err = o.EncodedObject(plumbing.AnyObject, orphaned)
+	c.Assert(err, Equals, plumbing.ErrObjectNotFound)
+
+	iter, err = o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	o.Reindex()
+	var reindexed int64
+	err = iter.ForEach(func(plumbing.EncodedObject) error {
+		reindexed++
+		return nil
+	})
+	c.Assert(err, IsNil)
+
+	_, err = o.EncodedObject(plumbing.AnyObject, orphaned)
+	c.Assert(err, IsNil)
 	lateCount, err := o.index[plumbing.NewHash(late.PackfileHash)].Count()
 	c.Assert(err, IsNil)
 	c.Assert(count, Equals, int64(f.ObjectsCount)+lateCount)
-	_, err = o.EncodedObject(plumbing.AnyObject, orphaned)
-	c.Assert(err, IsNil)
+	c.Assert(reindexed, Equals, count)
 }
 
 func (s *FsSuite) TestGetFromPackfileKeepDescriptors(c *C) {

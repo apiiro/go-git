@@ -62,9 +62,11 @@ func (s *ObjectStorage) requireIndex() error {
 	}
 
 	for _, h := range packs {
-		if err := s.loadIdxFile(h); err != nil {
+		idx, err := s.loadIdxFile(h)
+		if err != nil {
 			return err
 		}
+		s.index[h] = idx
 	}
 
 	return nil
@@ -75,10 +77,10 @@ func (s *ObjectStorage) Reindex() {
 	s.index = nil
 }
 
-func (s *ObjectStorage) loadIdxFile(h plumbing.Hash) (err error) {
+func (s *ObjectStorage) loadIdxFile(h plumbing.Hash) (_ idxfile.Index, err error) {
 	f, err := s.dir.ObjectPackIdx(h)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer ioutil.CheckClose(f, &err)
@@ -86,16 +88,15 @@ func (s *ObjectStorage) loadIdxFile(h plumbing.Hash) (err error) {
 	idxf := idxfile.NewMemoryIndex()
 	d := idxfile.NewDecoder(f)
 	if err = d.Decode(idxf); err != nil {
-		return err
+		return nil, err
 	}
 
 	if !bytes.Equal(idxf.PackfileChecksum[:], h[:]) {
-		return fmt.Errorf("%w: packfile mismatch: target is %q not %q",
+		return nil, fmt.Errorf("%w: packfile mismatch: target is %q not %q",
 			idxfile.ErrMalformedIdxFile, hex.EncodeToString(idxf.PackfileChecksum[:]), h.String())
 	}
 
-	s.index[h] = idxf
-	return err
+	return idxf, err
 }
 
 func (s *ObjectStorage) NewEncodedObject() plumbing.EncodedObject {
@@ -636,12 +637,15 @@ func (s *ObjectStorage) buildPackfileIters(
 		return nil, err
 	}
 
+	indexes := make(map[plumbing.Hash]idxfile.Index, len(packs))
 	for _, h := range packs {
-		if _, ok := s.index[h]; !ok {
-			if err := s.loadIdxFile(h); err != nil {
+		idx, ok := s.index[h]
+		if !ok {
+			if idx, err = s.loadIdxFile(h); err != nil {
 				return nil, err
 			}
 		}
+		indexes[h] = idx
 	}
 
 	return &lazyPackfilesIter{
@@ -652,7 +656,7 @@ func (s *ObjectStorage) buildPackfileIters(
 				return nil, err
 			}
 			return newPackfileIter(
-				s.dir.Fs(), pack, t, seen, s.index[h],
+				s.dir.Fs(), pack, t, seen, indexes[h],
 				s.objectCache, s.options.KeepDescriptors,
 				s.options.LargeObjectThreshold,
 			)
