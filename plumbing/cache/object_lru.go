@@ -18,6 +18,16 @@ type ObjectLRU struct {
 	mut        sync.Mutex
 }
 
+type lruEntry struct {
+	key interface{}
+	obj plumbing.EncodedObject
+}
+
+type packOffset struct {
+	pack   plumbing.Hash
+	offset int64
+}
+
 // NewObjectLRU creates a new ObjectLRU with the given maximum size. The maximum
 // size will never be exceeded.
 func NewObjectLRU(maxSize FileSize) *ObjectLRU {
@@ -36,6 +46,26 @@ func (c *ObjectLRU) Put(obj plumbing.EncodedObject) {
 	c.mut.Lock()
 	defer c.mut.Unlock()
 
+	// Checked before obj.Hash(), which may compute the hash over the whole content.
+	if FileSize(obj.Size()) > c.MaxSize {
+		return
+	}
+
+	c.put(obj.Hash(), obj)
+}
+
+func (c *ObjectLRU) PutByOffset(pack plumbing.Hash, offset int64, obj plumbing.EncodedObject) {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+
+	if FileSize(obj.Size()) > c.MaxSize {
+		return
+	}
+
+	c.put(packOffset{pack, offset}, obj)
+}
+
+func (c *ObjectLRU) put(key interface{}, obj plumbing.EncodedObject) {
 	if c.cache == nil {
 		c.actualSize = 0
 		c.cache = make(map[interface{}]*list.Element, 1000)
@@ -43,20 +73,14 @@ func (c *ObjectLRU) Put(obj plumbing.EncodedObject) {
 	}
 
 	objSize := FileSize(obj.Size())
-	// Checked before obj.Hash(), which may compute the hash over the whole content.
-	if objSize > c.MaxSize {
-		return
-	}
-
-	key := obj.Hash()
 	if ee, ok := c.cache[key]; ok {
-		oldObj := ee.Value.(plumbing.EncodedObject)
+		oldObj := ee.Value.(lruEntry).obj
 		// in this case objSize is a delta: new size - old size
 		objSize -= FileSize(oldObj.Size())
 		c.ll.MoveToFront(ee)
-		ee.Value = obj
+		ee.Value = lruEntry{key, obj}
 	} else {
-		ee := c.ll.PushFront(obj)
+		ee := c.ll.PushFront(lruEntry{key, obj})
 		c.cache[key] = ee
 	}
 
@@ -68,11 +92,11 @@ func (c *ObjectLRU) Put(obj plumbing.EncodedObject) {
 			break
 		}
 
-		lastObj := last.Value.(plumbing.EncodedObject)
-		lastSize := FileSize(lastObj.Size())
+		lastEntry := last.Value.(lruEntry)
+		lastSize := FileSize(lastEntry.obj.Size())
 
 		c.ll.Remove(last)
-		delete(c.cache, lastObj.Hash())
+		delete(c.cache, lastEntry.key)
 		c.actualSize -= lastSize
 	}
 }
@@ -83,13 +107,24 @@ func (c *ObjectLRU) Get(k plumbing.Hash) (plumbing.EncodedObject, bool) {
 	c.mut.Lock()
 	defer c.mut.Unlock()
 
-	ee, ok := c.cache[k]
+	return c.get(k)
+}
+
+func (c *ObjectLRU) GetByOffset(pack plumbing.Hash, offset int64) (plumbing.EncodedObject, bool) {
+	c.mut.Lock()
+	defer c.mut.Unlock()
+
+	return c.get(packOffset{pack, offset})
+}
+
+func (c *ObjectLRU) get(key interface{}) (plumbing.EncodedObject, bool) {
+	ee, ok := c.cache[key]
 	if !ok {
 		return nil, false
 	}
 
 	c.ll.MoveToFront(ee)
-	return ee.Value.(plumbing.EncodedObject), true
+	return ee.Value.(lruEntry).obj, true
 }
 
 // Clear the content of this object cache.
