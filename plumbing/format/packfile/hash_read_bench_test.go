@@ -2,7 +2,9 @@ package packfile_test
 
 import (
 	"bytes"
+	"cmp"
 	"io"
+	"slices"
 	"testing"
 
 	fixtures "github.com/go-git/go-git-fixtures/v4"
@@ -68,12 +70,9 @@ func decodeBenchIndex(b *testing.B, data []byte) *idxfile.MemoryIndex {
 }
 
 func largestFixturePack(b *testing.B) (*fixtures.Fixture, []byte, []plumbing.Hash, plumbing.Hash) {
-	var f *fixtures.Fixture
-	for _, candidate := range fixtures.ByTag("packfile") {
-		if f == nil || candidate.ObjectsCount > f.ObjectsCount {
-			f = candidate
-		}
-	}
+	f := slices.MaxFunc(fixtures.ByTag("packfile"), func(a, b *fixtures.Fixture) int {
+		return cmp.Compare(a.ObjectsCount, b.ObjectsCount)
+	})
 
 	data, err := io.ReadAll(f.Idx())
 	if err != nil {

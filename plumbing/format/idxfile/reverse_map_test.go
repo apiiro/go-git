@@ -56,8 +56,8 @@ func TestFindHashOnMalformedIndex(t *testing.T) {
 	_, err = index.FindOffset(large)
 	require.ErrorIs(t, err, ErrMalformedIdxFile)
 
-	_, err = index.FindHash(offset)
-	require.ErrorIs(t, err, ErrMalformedIdxFile)
-	_, err = index.FindHash(offset)
-	require.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+	for range 2 {
+		_, err = index.FindHash(offset)
+		require.ErrorIs(t, err, ErrMalformedIdxFile)
+	}
 }

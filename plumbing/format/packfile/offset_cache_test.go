@@ -3,6 +3,7 @@ package packfile_test
 import (
 	"bytes"
 	"fmt"
+	"hash/adler32"
 	"io"
 	"runtime"
 	"slices"
@@ -38,14 +39,22 @@ func newBlobChain(t *testing.T, seed string, size int, types ...plumbing.ObjectT
 		fmt.Fprintf(&content, "%s line %d of the chain\n", seed, i)
 	}
 
-	chain := blobChain{}
+	var links []packfile.ChainLink
 	for i, typ := range append([]plumbing.ObjectType{plumbing.BlobObject}, types...) {
 		fmt.Fprintf(&content, "%s link %d\n", seed, i)
-		link := packfile.ChainLink{Type: typ, Content: bytes.Clone(content.Bytes())}
-		chain.links = append(chain.links, link)
+		links = append(links, packfile.ChainLink{Type: typ, Content: bytes.Clone(content.Bytes())})
+	}
+
+	return buildBlobChain(t, links...)
+}
+
+func buildBlobChain(t *testing.T, links ...packfile.ChainLink) blobChain {
+	t.Helper()
+
+	chain := blobChain{links: links, pack: packfile.BuildChainPack(t, links...)}
+	for _, link := range links {
 		chain.hashes = append(chain.hashes, plumbing.ComputeHash(plumbing.BlobObject, link.Content))
 	}
-	chain.pack = packfile.BuildChainPack(t, chain.links...)
 
 	return chain
 }
@@ -54,29 +63,12 @@ func ofsChain(depth int) []plumbing.ObjectType {
 	return slices.Repeat([]plumbing.ObjectType{plumbing.OFSDeltaObject}, depth)
 }
 
-func entryOffsets(t *testing.T, pack []byte) []int64 {
-	t.Helper()
-
-	scanner := packfile.NewScanner(bytes.NewReader(pack))
-	_, count, err := scanner.Header()
-	require.NoError(t, err)
-
-	offsets := make([]int64, 0, count)
-	for range count {
-		header, err := scanner.NextObjectHeader()
-		require.NoError(t, err)
-		offsets = append(offsets, header.Offset)
-	}
-
-	return offsets
-}
-
 func indexOf(t *testing.T, pack []byte, hashes []plumbing.Hash) *idxfile.MemoryIndex {
 	t.Helper()
 
 	writer := new(idxfile.Writer)
 	require.NoError(t, writer.OnHeader(uint32(len(hashes))))
-	for i, offset := range entryOffsets(t, pack) {
+	for i, offset := range packfile.EntryOffsets(t, pack) {
 		require.NoError(t, writer.OnInflatedObjectContent(hashes[i], offset, 0, nil))
 	}
 	require.NoError(t, writer.OnFooter(plumbing.Hash(pack[len(pack)-hash.Size:])))
@@ -100,7 +92,12 @@ func packOnDisk(t *testing.T, fs billy.Filesystem, pack []byte) billy.File {
 
 type seekCounter struct {
 	billy.Filesystem
-	seeks map[int64]int
+	seeks               map[int64]int
+	opens, trailerReads int
+}
+
+func newSeekCounter(fs billy.Filesystem) *seekCounter {
+	return &seekCounter{Filesystem: fs, seeks: map[int64]int{}}
 }
 
 func (c *seekCounter) Open(name string) (billy.File, error) {
@@ -108,6 +105,7 @@ func (c *seekCounter) Open(name string) (billy.File, error) {
 	if err != nil || !strings.HasSuffix(name, ".pack") {
 		return file, err
 	}
+	c.opens++
 
 	return &seekCountingFile{file, c}, nil
 }
@@ -118,8 +116,11 @@ type seekCountingFile struct {
 }
 
 func (f *seekCountingFile) Seek(offset int64, whence int) (int64, error) {
-	if whence == io.SeekStart {
+	switch whence {
+	case io.SeekStart:
 		f.counter.seeks[offset]++
+	case io.SeekEnd:
+		f.counter.trailerReads++
 	}
 
 	return f.File.Seek(offset, whence)
@@ -156,17 +157,24 @@ func (forgetfulCache) Get(plumbing.Hash) (plumbing.EncodedObject, bool) { return
 
 func (forgetfulCache) Clear() {}
 
+func readAll(t *testing.T, obj plumbing.EncodedObject) []byte {
+	t.Helper()
+
+	reader, err := obj.Reader()
+	require.NoError(t, err)
+	content, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+
+	return content
+}
+
 func requireObject(t *testing.T, obj plumbing.EncodedObject, typ plumbing.ObjectType, content []byte) {
 	t.Helper()
 
 	require.Equal(t, typ, obj.Type())
 	require.Equal(t, int64(len(content)), obj.Size())
-	reader, err := obj.Reader()
-	require.NoError(t, err)
-	got, err := io.ReadAll(reader)
-	require.NoError(t, err)
-	require.NoError(t, reader.Close())
-	require.True(t, bytes.Equal(content, got), "content differs")
+	require.True(t, bytes.Equal(content, readAll(t, obj)), "content differs")
 	require.Equal(t, plumbing.ComputeHash(typ, content), obj.Hash())
 }
 
@@ -220,11 +228,7 @@ func TestPackfileGetNeverRunsReverseLookup(t *testing.T) {
 
 						obj, err := p.Get(entry.Hash)
 						require.NoError(t, err)
-						reader, err := obj.Reader()
-						require.NoError(t, err)
-						content, err := io.ReadAll(reader)
-						require.NoError(t, err)
-						require.NoError(t, reader.Close())
+						content := readAll(t, obj)
 						require.Equal(t, entry.Hash, plumbing.ComputeHash(obj.Type(), content))
 						require.Equal(t, int64(len(content)), obj.Size())
 					}
@@ -245,24 +249,20 @@ func TestFirstReadAllocationDoesNotGrowWithIndex(t *testing.T) {
 		for i := len(links); i < entries; i++ {
 			links = append(links, packfile.ChainLink{Type: plumbing.BlobObject, Content: fmt.Appendf(nil, "filler %d", i)})
 		}
-		hashes := make([]plumbing.Hash, len(links))
-		for i, link := range links {
-			hashes[i] = plumbing.ComputeHash(plumbing.BlobObject, link.Content)
-		}
-		pack := packfile.BuildChainPack(t, links...)
-		index := indexOf(t, pack, hashes)
-		file := packOnDisk(t, memfs.New(), pack)
+		chain := buildBlobChain(t, links...)
+		index := indexOf(t, chain.pack, chain.hashes)
+		file := packOnDisk(t, memfs.New(), chain.pack)
 
 		read := func(index idxfile.Index) uint64 {
 			p := packfile.NewPackfileWithCache(index, nil, file, cache.NewObjectLRUDefault(), 0)
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			_, err := p.Get(hashes[1])
+			_, err := p.Get(chain.hashes[1])
 			runtime.ReadMemStats(&after)
 			require.NoError(t, err)
 			return after.TotalAlloc - before.TotalAlloc
 		}
-		read(indexOf(t, pack, hashes))
+		read(indexOf(t, chain.pack, chain.hashes))
 
 		return read(index)
 	}
@@ -311,12 +311,18 @@ func TestReadByHashMatchesBuiltContent(t *testing.T) {
 			}
 
 			t.Run(fmt.Sprintf("packfile/%s/%s", name, order), func(t *testing.T) {
-				p := packfile.NewPackfile(indexOf(t, chain.pack, chain.hashes), nil, packOnDisk(t, memfs.New(), chain.pack), 0)
+				objects := cache.NewObjectLRUDefault()
+				p := packfile.NewPackfileWithCache(
+					indexOf(t, chain.pack, chain.hashes), nil, packOnDisk(t, memfs.New(), chain.pack), objects, 0)
 				for range 2 {
 					for _, i := range sequence {
 						obj, err := p.Get(chain.hashes[i])
 						require.NoError(t, err)
 						requireObject(t, obj, plumbing.BlobObject, chain.links[i].Content)
+						require.IsType(t, &plumbing.MemoryObject{}, obj)
+						cached, ok := objects.Get(chain.hashes[i])
+						require.True(t, ok)
+						require.Same(t, obj, cached)
 					}
 				}
 			})
@@ -359,10 +365,7 @@ func TestThinPackResolvesThroughStorage(t *testing.T) {
 
 		obj, err := storage.EncodedObject(plumbing.AnyObject, entry.Hash)
 		require.NoError(t, err)
-		reader, err := obj.Reader()
-		require.NoError(t, err)
-		content, err := io.ReadAll(reader)
-		require.NoError(t, err)
+		content := readAll(t, obj)
 		require.Equal(t, entry.Hash, plumbing.ComputeHash(obj.Type(), content))
 	}
 }
@@ -372,39 +375,28 @@ func TestObjectCacheOnlyHoldsContentHashes(t *testing.T) {
 		plumbing.OFSDeltaObject, plumbing.REFDeltaObject, plumbing.OFSDeltaObject)
 
 	fs := memfs.New()
-	recorder := &recordingCache{Object: cache.NewObjectLRUDefault()}
+	recorder := &packfile.PutRecorder{Object: cache.NewObjectLRUDefault()}
 	p := packfile.NewPackfileWithCache(indexOf(t, chain.pack, chain.hashes), fs, packOnDisk(t, fs, chain.pack), recorder, 0)
 
 	obj, err := p.Get(chain.hashes[3])
 	require.NoError(t, err)
 	requireObject(t, obj, plumbing.BlobObject, chain.links[3].Content)
+	decodedAsBase, err := p.Get(chain.hashes[2])
+	require.NoError(t, err)
+	requireObject(t, decodedAsBase, plumbing.BlobObject, chain.links[2].Content)
 
 	var keys []plumbing.Hash
-	for _, put := range recorder.puts {
-		reader, err := put.Reader()
-		require.NoError(t, err)
-		content, err := io.ReadAll(reader)
-		require.NoError(t, err)
-		require.Equal(t, plumbing.ComputeHash(put.Type(), content), put.Hash())
+	for _, put := range recorder.Puts {
+		require.Equal(t, plumbing.ComputeHash(put.Type(), readAll(t, put)), put.Hash())
 		keys = append(keys, put.Hash())
 	}
-	require.ElementsMatch(t, []plumbing.Hash{chain.hashes[1], chain.hashes[3]}, keys)
-}
-
-type recordingCache struct {
-	cache.Object
-	puts []plumbing.EncodedObject
-}
-
-func (c *recordingCache) Put(o plumbing.EncodedObject) {
-	c.puts = append(c.puts, o)
-	c.Object.Put(o)
+	require.ElementsMatch(t, []plumbing.Hash{chain.hashes[1], chain.hashes[2], chain.hashes[3]}, keys)
 }
 
 func TestDeltaChainIsDecodedOnce(t *testing.T) {
 	chain := newBlobChain(t, "once", 1024, ofsChain(50)...)
 	fs := storedPack(t, chain.pack)
-	offsets := entryOffsets(t, chain.pack)
+	offsets := packfile.EntryOffsets(t, chain.pack)
 
 	ascending := make([]int, len(chain.links))
 	for i := range ascending {
@@ -421,7 +413,7 @@ func TestDeltaChainIsDecodedOnce(t *testing.T) {
 		for order, sequence := range map[string][]int{"ascending": ascending, "descending": descending} {
 			for _, keep := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s/%s/keep %t", cacheName, order, keep), func(t *testing.T) {
-					counter := &seekCounter{fs, map[int64]int{}}
+					counter := newSeekCounter(fs)
 					storage := filesystem.NewStorageWithOptions(counter, newCache(), filesystem.Options{KeepDescriptors: keep})
 					defer func() { require.NoError(t, storage.Close()) }()
 
@@ -437,7 +429,7 @@ func TestDeltaChainIsDecodedOnce(t *testing.T) {
 	}
 
 	t.Run("storages sharing a cache", func(t *testing.T) {
-		counter := &seekCounter{fs, map[int64]int{}}
+		counter := newSeekCounter(fs)
 		shared := cache.NewObjectLRUDefault()
 		for _, i := range []int{len(chain.links) - 1, 1} {
 			obj, err := filesystem.NewStorage(counter, shared).EncodedObject(plumbing.AnyObject, chain.hashes[i])
@@ -448,7 +440,7 @@ func TestDeltaChainIsDecodedOnce(t *testing.T) {
 	})
 
 	t.Run("iterator over a cache filled by another packfile", func(t *testing.T) {
-		counter := &seekCounter{memfs.New(), map[int64]int{}}
+		counter := newSeekCounter(memfs.New())
 		packOnDisk(t, counter.Filesystem, chain.pack)
 		index := indexOf(t, chain.pack, chain.hashes)
 		shared := cache.NewObjectLRUDefault()
@@ -473,18 +465,13 @@ func TestDeltaChainIsDecodedOnce(t *testing.T) {
 }
 
 func TestFSObjectReaderReusesAnEntryDecodedAsBase(t *testing.T) {
-	chain := blobChain{links: []packfile.ChainLink{
-		{Type: plumbing.BlobObject, Content: bytes.Repeat([]byte("large base of a small delta\n"), 1000)},
-		{Type: plumbing.OFSDeltaObject, Content: bytes.Repeat([]byte("large base of a small delta\n"), 10)},
-	}}
-	for _, link := range chain.links {
-		chain.hashes = append(chain.hashes, plumbing.ComputeHash(plumbing.BlobObject, link.Content))
-	}
-	chain.pack = packfile.BuildChainPack(t, chain.links...)
+	chain := buildBlobChain(t,
+		packfile.ChainLink{Type: plumbing.BlobObject, Content: bytes.Repeat([]byte("large base of a small delta\n"), 1000)},
+		packfile.ChainLink{Type: plumbing.OFSDeltaObject, Content: bytes.Repeat([]byte("large base of a small delta\n"), 10)})
 
 	for _, threshold := range []int64{0, 1} {
 		t.Run(fmt.Sprintf("threshold %d", threshold), func(t *testing.T) {
-			counter := &seekCounter{storedPack(t, chain.pack), map[int64]int{}}
+			counter := newSeekCounter(storedPack(t, chain.pack))
 			storage := filesystem.NewStorageWithOptions(counter, cache.NewObjectLRUDefault(),
 				filesystem.Options{LargeObjectThreshold: threshold})
 
@@ -508,7 +495,7 @@ func TestSamePackOffsetInTwoPacksStaysSeparate(t *testing.T) {
 		newBlobChain(t, "first", 1024, plumbing.OFSDeltaObject),
 		newBlobChain(t, "other", 1024, plumbing.OFSDeltaObject),
 	}
-	require.Equal(t, entryOffsets(t, chains[0].pack)[0], entryOffsets(t, chains[1].pack)[0])
+	require.Equal(t, packfile.EntryOffsets(t, chains[0].pack)[0], packfile.EntryOffsets(t, chains[1].pack)[0])
 
 	for _, chain := range chains {
 		storage := filesystem.NewStorage(storedPack(t, chain.pack), shared)
@@ -522,18 +509,12 @@ func TestFailedDecodeIsNotKeptByOffset(t *testing.T) {
 	root := bytes.Repeat([]byte("failed decode root\n"), 20)
 	middle := append(bytes.Clone(root), "middle\n"...)
 	broken := packfile.DiffDelta(append(bytes.Clone(root), "other length"...), middle)
-	links := []packfile.ChainLink{
-		{Type: plumbing.BlobObject, Content: root},
-		{Type: plumbing.OFSDeltaObject, Content: middle, Delta: broken},
-		{Type: plumbing.OFSDeltaObject, Content: append(bytes.Clone(middle), "top\n"...)},
-		{Type: plumbing.BlobObject, Content: []byte("damaged checksum")},
-	}
-	hashes := make([]plumbing.Hash, len(links))
-	for i, link := range links {
-		hashes[i] = plumbing.ComputeHash(plumbing.BlobObject, link.Content)
-	}
-	pack := packfile.BuildChainPack(t, links...)
-	pack[len(pack)-hash.Size-1] ^= 0xff
+	chain := buildBlobChain(t,
+		packfile.ChainLink{Type: plumbing.BlobObject, Content: root},
+		packfile.ChainLink{Type: plumbing.OFSDeltaObject, Content: middle, Delta: broken},
+		packfile.ChainLink{Type: plumbing.OFSDeltaObject, Content: append(bytes.Clone(middle), "top\n"...)},
+		packfile.ChainLink{Type: plumbing.BlobObject, Content: []byte("damaged checksum")})
+	chain.pack[len(chain.pack)-hash.Size-1] ^= 0xff
 
 	for name, subject := range map[string]struct {
 		onDisk bool
@@ -546,23 +527,23 @@ func TestFailedDecodeIsNotKeptByOffset(t *testing.T) {
 		"regular object": {false, 3, 3},
 	} {
 		t.Run(name, func(t *testing.T) {
-			index := indexOf(t, pack, hashes)
+			index := indexOf(t, chain.pack, chain.hashes)
 			fs := memfs.New()
-			file := packOnDisk(t, fs, pack)
+			file := packOnDisk(t, fs, chain.pack)
 			if !subject.onDisk {
 				fs = nil
 			}
-			objects := cache.WithOffsets(forgetfulCache{}).(cache.ObjectByOffset)
+			objects := cache.WithOffsets(forgetfulCache{})
 			p := packfile.NewPackfileWithCache(index, fs, file, objects, 0)
 
-			_, first := p.Get(hashes[subject.read])
+			_, first := p.Get(chain.hashes[subject.read])
 			require.Error(t, first)
-			_, second := p.Get(hashes[subject.read])
+			_, second := p.Get(chain.hashes[subject.read])
 			require.Equal(t, first, second)
 
-			_, kept := objects.GetByOffset(index.PackfileChecksum, entryOffsets(t, pack)[0])
+			_, kept := objects.GetByOffset(index.PackfileChecksum, packfile.EntryOffsets(t, chain.pack)[0])
 			require.Equal(t, subject.read != 3, kept)
-			broken, err := index.FindOffset(hashes[subject.broken])
+			broken, err := index.FindOffset(chain.hashes[subject.broken])
 			require.NoError(t, err)
 			_, kept = objects.GetByOffset(index.PackfileChecksum, broken)
 			require.False(t, kept)
@@ -570,10 +551,130 @@ func TestFailedDecodeIsNotKeptByOffset(t *testing.T) {
 	}
 }
 
+func TestMisplacedBaseIsRejected(t *testing.T) {
+	type misplaced struct {
+		skew  int64
+		links []packfile.ChainLink
+	}
+	cases := map[string]misplaced{}
+
+	for _, typ := range []plumbing.ObjectType{
+		plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject,
+	} {
+		base := bytes.Repeat([]byte("misplaced base\n"), 100)[:int(typ)<<8|0x54]
+		cases["inside the header as a "+typ.String()] = misplaced{1, []packfile.ChainLink{
+			{Type: plumbing.BlobObject, Content: base},
+			{Type: plumbing.OFSDeltaObject, Content: append(bytes.Clone(base), "top\n"...)},
+		}}
+	}
+
+	var filler []byte
+	for i := 0; ; i++ {
+		filler = fmt.Appendf(nil, "filler %d", i)
+		if last := byte(adler32.Checksum(filler)); last >= 0x90 && last < 0xd0 {
+			break
+		}
+	}
+	cases["one byte before an empty entry"] = misplaced{-1, []packfile.ChainLink{
+		{Type: plumbing.BlobObject, Content: filler},
+		{Type: plumbing.BlobObject, Content: []byte{}},
+		{Type: plumbing.OFSDeltaObject, Content: []byte("top\n")},
+	}}
+
+	for name, subject := range cases {
+		for _, onDisk := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/fs %t", name, onDisk), func(t *testing.T) {
+				links := slices.Clone(subject.links)
+				last := len(links) - 1
+				offsets := packfile.EntryOffsets(t, packfile.BuildChainPack(t, links...))
+				target := offsets[last-1] + subject.skew
+				links[last].Distance = offsets[last] - target
+				chain := buildBlobChain(t, links...)
+
+				index := indexOf(t, chain.pack, chain.hashes)
+				fs := memfs.New()
+				file := packOnDisk(t, fs, chain.pack)
+				if !onDisk {
+					fs = nil
+				}
+				objects := cache.NewObjectLRUDefault()
+				p := packfile.NewPackfileWithCache(index, fs, file, objects, 0)
+
+				for range 2 {
+					_, err := p.Get(chain.hashes[last])
+					require.ErrorIs(t, err, packfile.ErrInflatedSizeMismatch)
+				}
+				_, kept := objects.GetByOffset(index.PackfileChecksum, target)
+				require.False(t, kept)
+			})
+		}
+	}
+}
+
+func TestBaseReadByHashStaysCachedByOffset(t *testing.T) {
+	chain := newBlobChain(t, "kept", 4*1024, ofsChain(6)...)
+	leaf := len(chain.links) - 1
+	base, size := leaf-1, len(chain.links[leaf].Content)
+	chain = buildBlobChain(t, append(chain.links,
+		packfile.ChainLink{Type: plumbing.BlobObject, Content: bytes.Repeat([]byte("x"), size)},
+		packfile.ChainLink{Type: plumbing.BlobObject, Content: bytes.Repeat([]byte("y"), size)})...)
+
+	counter := newSeekCounter(storedPack(t, chain.pack))
+	storage := filesystem.NewStorage(counter, cache.NewObjectLRU(cache.FileSize(2*size)))
+	for _, i := range []int{base, leaf + 1, base, leaf + 2, base, leaf} {
+		obj, err := storage.EncodedObject(plumbing.AnyObject, chain.hashes[i])
+		require.NoError(t, err)
+		requireObject(t, obj, plumbing.BlobObject, chain.links[i].Content)
+	}
+	counter.requireOneDecodeEach(t, packfile.EntryOffsets(t, chain.pack))
+}
+
+func TestSizeComesFromTheCaches(t *testing.T) {
+	chain := newBlobChain(t, "sizes", 1024, plumbing.OFSDeltaObject)
+	fs := storedPack(t, chain.pack)
+
+	decodedAsBase := cache.NewObjectLRUDefault()
+	_, err := filesystem.NewStorage(fs, decodedAsBase).EncodedObject(plumbing.AnyObject, chain.hashes[1])
+	require.NoError(t, err)
+
+	cachedByHash := cache.NewObjectLRUDefault()
+	root := &plumbing.MemoryObject{}
+	root.SetType(plumbing.BlobObject)
+	_, err = root.Write(chain.links[0].Content)
+	require.NoError(t, err)
+	cachedByHash.Put(root)
+
+	for name, objects := range map[string]cache.Object{"decoded as a base": decodedAsBase, "cached by hash": cachedByHash} {
+		t.Run(name, func(t *testing.T) {
+			counter := newSeekCounter(fs)
+			size, err := filesystem.NewStorage(counter, objects).EncodedObjectSize(chain.hashes[0])
+			require.NoError(t, err)
+			require.Equal(t, int64(len(chain.links[0].Content)), size)
+			require.Zero(t, counter.opens)
+		})
+	}
+}
+
+func TestPackTrailerIsReadOnce(t *testing.T) {
+	chain := newBlobChain(t, "trailer", 1024, ofsChain(3)...)
+	index := indexOf(t, chain.pack, chain.hashes)
+	index.PackfileChecksum = [hash.Size]byte{}
+
+	counter := newSeekCounter(memfs.New())
+	p := packfile.NewPackfile(index, nil, packOnDisk(t, counter, chain.pack), 0)
+	for range 2 {
+		for _, h := range chain.hashes {
+			_, err := p.Get(h)
+			require.NoError(t, err)
+		}
+	}
+	require.Equal(t, 1, counter.trailerReads)
+}
+
 func TestOffsetReadersStillWorkAfterReadsByHash(t *testing.T) {
 	chain := newBlobChain(t, "offsets", 1024,
 		plumbing.OFSDeltaObject, plumbing.OFSDeltaObject, plumbing.OFSDeltaObject)
-	offsets := entryOffsets(t, chain.pack)
+	offsets := packfile.EntryOffsets(t, chain.pack)
 	storage := filesystem.NewStorageWithOptions(storedPack(t, chain.pack), cache.NewObjectLRUDefault(),
 		filesystem.Options{KeepDescriptors: true})
 	defer func() { require.NoError(t, storage.Close()) }()

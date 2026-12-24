@@ -66,7 +66,7 @@ func (o *FSObject) Reader() (io.ReadCloser, error) {
 	}
 
 	p := NewPackfileWithCache(o.index, nil, f, o.cache, o.largeObjectThreshold)
-	if obj, ok := p.cachedObject(o.offset, o.hash); ok && obj != o {
+	if obj, ok := p.cachedByOffset(o.offset, o.hash); ok {
 		if err := f.Close(); err != nil {
 			return nil, err
 		}

@@ -40,9 +40,10 @@ type Packfile struct {
 	fs                   billy.Filesystem
 	file                 billy.File
 	s                    *Scanner
-	deltaBaseCache       cache.Object
+	deltaBaseCache       cache.ObjectByOffset
 	offsetToType         map[int64]plumbing.ObjectType
 	largeObjectThreshold int64
+	packID               *plumbing.Hash
 }
 
 type offsetObject struct {
@@ -68,6 +69,7 @@ func NewPackfileWithCache(
 		cache.WithOffsets(objectCache),
 		make(map[int64]plumbing.ObjectType),
 		largeObjectThreshold,
+		nil,
 	}
 }
 
@@ -234,9 +236,14 @@ func (p *Packfile) entryHeaderAtOffset(offset int64) (*ObjectHeader, error) {
 
 func (p *Packfile) cachedObject(offset int64, hash plumbing.Hash) (plumbing.EncodedObject, bool) {
 	if obj, ok := p.cacheGet(hash); ok {
+		p.offsetCacheGet(offset)
 		return obj, true
 	}
 
+	return p.cachedByOffset(offset, hash)
+}
+
+func (p *Packfile) cachedByOffset(offset int64, hash plumbing.Hash) (plumbing.EncodedObject, bool) {
 	base, ok := p.offsetCacheGet(offset)
 	if !ok {
 		return nil, false
@@ -382,23 +389,26 @@ func (p *Packfile) getReaderDirect(h *ObjectHeader) (io.ReadCloser, error) {
 }
 
 // getNextMemoryObject reads the object at h into memory. hash is the object's hash from the
-// index, or ZeroHash when unknown; setting it spares the delta base cache from hashing the
-// whole content to key it, which dominates the cost of resolving long chains of large objects.
+// index, or ZeroHash when unknown, and then the object is cached by offset alone. Neither case
+// hashes it for a key, which dominates the cost of resolving long chains of large objects.
 func (p *Packfile) getNextMemoryObject(h *ObjectHeader, hash plumbing.Hash) (plumbing.EncodedObject, error) {
 	var entry = new(offsetObject)
 	entry.SetHash(hash)
-	entry.SetSize(h.Length)
 	entry.SetType(h.Type)
 
 	var obj plumbing.EncodedObject = entry
 	if !hash.IsZero() {
 		obj = &entry.MemoryObject
+		obj.SetSize(h.Length)
 	}
 
 	var err error
 	switch h.Type {
 	case plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject:
 		err = p.fillRegularObjectContent(obj)
+		if err == nil && hash.IsZero() && obj.Size() != h.Length {
+			err = ErrInflatedSizeMismatch
+		}
 	case plumbing.REFDeltaObject:
 		err = p.fillREFDeltaObjectContent(obj, h.Reference)
 	case plumbing.OFSDeltaObject:
@@ -539,18 +549,22 @@ func (p *Packfile) cachePut(obj plumbing.EncodedObject) {
 }
 
 func (p *Packfile) offsetCache() (cache.ObjectByOffset, plumbing.Hash, bool) {
-	c, ok := p.deltaBaseCache.(cache.ObjectByOffset)
-	if !ok {
+	if p.deltaBaseCache == nil {
 		return nil, plumbing.ZeroHash, false
 	}
 
-	if idx, ok := p.Index.(*idxfile.MemoryIndex); ok && idx.PackfileChecksum != plumbing.ZeroHash {
-		return c, idx.PackfileChecksum, true
+	if p.packID == nil {
+		var id plumbing.Hash
+		if idx, ok := p.Index.(*idxfile.MemoryIndex); ok {
+			id = idx.PackfileChecksum
+		}
+		if id.IsZero() {
+			id, _ = p.ID()
+		}
+		p.packID = &id
 	}
 
-	id, err := p.ID()
-
-	return c, id, err == nil
+	return p.deltaBaseCache, *p.packID, !p.packID.IsZero()
 }
 
 func (p *Packfile) offsetCacheGet(offset int64) (*offsetObject, bool) {
@@ -559,11 +573,7 @@ func (p *Packfile) offsetCacheGet(offset int64) (*offsetObject, bool) {
 		return nil, false
 	}
 
-	obj, ok := c.GetByOffset(pack, offset)
-	if !ok {
-		return nil, false
-	}
-
+	obj, _ := c.GetByOffset(pack, offset)
 	entry, ok := obj.(*offsetObject)
 
 	return entry, ok

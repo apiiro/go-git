@@ -2,6 +2,7 @@ package packfile
 
 import (
 	"bytes"
+	"cmp"
 	"testing"
 
 	"github.com/go-git/go-billy/v5/memfs"
@@ -14,9 +15,10 @@ import (
 )
 
 type ChainLink struct {
-	Type    plumbing.ObjectType
-	Content []byte
-	Delta   []byte
+	Type     plumbing.ObjectType
+	Content  []byte
+	Delta    []byte
+	Distance int64
 }
 
 func BuildChainPack(t *testing.T, links ...ChainLink) []byte {
@@ -32,7 +34,7 @@ func BuildChainPack(t *testing.T, links ...ChainLink) []byte {
 				object.content = DiffDelta(previous, link.Content)
 			}
 			object.reference = plumbing.ComputeHash(plumbing.BlobObject, previous)
-			object.offsetDeltaDistance = -1
+			object.offsetDeltaDistance = cmp.Or(link.Distance, -1)
 		}
 		objects = append(objects, object)
 	}
@@ -40,13 +42,30 @@ func BuildChainPack(t *testing.T, links ...ChainLink) []byte {
 	return buildTestPack(t, objects...)
 }
 
-type putRecorder struct {
-	cache.Object
-	puts []plumbing.EncodedObject
+func EntryOffsets(t *testing.T, pack []byte) []int64 {
+	t.Helper()
+
+	scanner := NewScanner(bytes.NewReader(pack))
+	_, count, err := scanner.Header()
+	require.NoError(t, err)
+
+	offsets := make([]int64, 0, count)
+	for range count {
+		header, err := scanner.NextObjectHeader()
+		require.NoError(t, err)
+		offsets = append(offsets, header.Offset)
+	}
+
+	return offsets
 }
 
-func (r *putRecorder) Put(o plumbing.EncodedObject) {
-	r.puts = append(r.puts, o)
+type PutRecorder struct {
+	cache.Object
+	Puts []plumbing.EncodedObject
+}
+
+func (r *PutRecorder) Put(o plumbing.EncodedObject) {
+	r.Puts = append(r.Puts, o)
 	r.Object.Put(o)
 }
 
@@ -58,30 +77,22 @@ func TestOffsetOnlyBaseIsNeverHashed(t *testing.T) {
 		ChainLink{Type: plumbing.OFSDeltaObject, Content: middle},
 	)
 
-	scanner := NewScanner(bytes.NewReader(pack))
-	_, _, err := scanner.Header()
-	require.NoError(t, err)
-	_, err = scanner.NextObjectHeader()
-	require.NoError(t, err)
-	_, _, err = scanner.NextObject(&bytes.Buffer{})
-	require.NoError(t, err)
-	header, err := scanner.NextObjectHeader()
-	require.NoError(t, err)
+	offset := EntryOffsets(t, pack)[1]
 
 	fs := memfs.New()
 	require.NoError(t, util.WriteFile(fs, "pack", pack, 0o600))
 	file, err := fs.Open("pack")
 	require.NoError(t, err)
 
-	recorder := &putRecorder{Object: cache.NewObjectLRUDefault()}
+	recorder := &PutRecorder{Object: cache.NewObjectLRUDefault()}
 	p := NewPackfileWithCache(idxfile.NewMemoryIndex(), fs, file, recorder, 0)
 
-	decoded, err := p.baseAtOffset(header.Offset)
+	decoded, err := p.baseAtOffset(offset)
 	require.NoError(t, err)
 	require.IsType(t, &offsetObject{}, decoded)
-	require.Empty(t, recorder.puts)
+	require.Empty(t, recorder.Puts)
 
-	cached, err := p.baseAtOffset(header.Offset)
+	cached, err := p.baseAtOffset(offset)
 	require.NoError(t, err)
 	require.Same(t, decoded, cached)
 

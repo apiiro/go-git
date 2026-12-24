@@ -26,7 +26,7 @@ type ObjectStorage struct {
 
 	// objectCache is an object cache uses to cache delta's bases and also recently
 	// loaded loose objects
-	objectCache cache.Object
+	objectCache cache.ObjectByOffset
 
 	dir   *dotgit.DotGit
 	index map[plumbing.Hash]idxfile.Index
@@ -295,6 +295,9 @@ func (s *ObjectStorage) encodedObjectSizeFromPackfile(h plumbing.Hash) (
 
 	idx := s.index[pack]
 	if obj, ok := s.objectCache.Get(h); ok {
+		return obj.Size(), nil
+	}
+	if obj, ok := s.objectCache.GetByOffset(pack, offset); ok {
 		return obj.Size(), nil
 	}
 

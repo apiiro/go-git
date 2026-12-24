@@ -61,6 +61,7 @@ type MemoryIndex struct {
 
 	offsetHash      map[int64]plumbing.Hash
 	offsetBuildOnce sync.Once
+	offsetHashErr   error
 }
 
 var _ Index = (*MemoryIndex)(nil)
@@ -172,12 +173,11 @@ func (idx *MemoryIndex) FindHash(o int64) (plumbing.Hash, error) {
 	var hash plumbing.Hash
 	var ok bool
 
-	var genErr error
 	idx.offsetBuildOnce.Do(func() {
-		genErr = idx.genOffsetHash()
+		idx.offsetHashErr = idx.genOffsetHash()
 	})
-	if genErr != nil {
-		return plumbing.ZeroHash, genErr
+	if idx.offsetHashErr != nil {
+		return plumbing.ZeroHash, idx.offsetHashErr
 	}
 
 	hash, ok = idx.offsetHash[o]

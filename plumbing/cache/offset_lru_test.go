@@ -65,7 +65,7 @@ func TestClearEmptiesOffsetEntries(t *testing.T) {
 		"third party": struct{ Object }{NewObjectLRUDefault()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			offsets := WithOffsets(c).(ObjectByOffset)
+			offsets := WithOffsets(c)
 			hashed := newObject("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Byte)
 			offsets.Put(hashed)
 			offsets.PutByOffset(firstPack, 1, sizedObject(Byte))
@@ -80,7 +80,7 @@ func TestClearEmptiesOffsetEntries(t *testing.T) {
 }
 
 func TestWithOffsets(t *testing.T) {
-	require.Nil(t, WithOffsets(nil))
+	require.True(t, WithOffsets(nil) == nil)
 
 	lru := NewObjectLRU(Byte)
 	require.Same(t, lru, WithOffsets(lru))
@@ -88,10 +88,9 @@ func TestWithOffsets(t *testing.T) {
 	wrapped := WithOffsets(struct{ Object }{lru})
 	require.Same(t, wrapped, WithOffsets(wrapped))
 
-	offsets := wrapped.(ObjectByOffset)
 	fits, tooBig := sizedObject(DefaultMaxSize), sizedObject(DefaultMaxSize+Byte)
-	offsets.PutByOffset(firstPack, 1, fits)
-	offsets.PutByOffset(firstPack, 2, tooBig)
-	requireKept(t, offsets, firstPack, 1, fits)
-	requireKept(t, offsets, firstPack, 2, nil)
+	wrapped.PutByOffset(firstPack, 1, fits)
+	wrapped.PutByOffset(firstPack, 2, tooBig)
+	requireKept(t, wrapped, firstPack, 1, fits)
+	requireKept(t, wrapped, firstPack, 2, nil)
 }

@@ -31,9 +31,9 @@ type ObjectByOffset interface {
 	PutByOffset(pack plumbing.Hash, offset int64, o plumbing.EncodedObject)
 }
 
-func WithOffsets(c Object) Object {
-	if _, ok := c.(ObjectByOffset); ok || c == nil {
-		return c
+func WithOffsets(c Object) ObjectByOffset {
+	if o, ok := c.(ObjectByOffset); ok || c == nil {
+		return o
 	}
 
 	return &objectWithOffsets{Object: c, offsets: NewObjectLRUDefault()}
