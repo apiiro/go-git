@@ -3261,6 +3261,20 @@ func (s *RepositorySuite) testRepackObjects(
 	c.Assert(err, IsNil)
 	numPacksEnd := len(packs)
 	c.Assert(numPacksEnd, Equals, expectedPacks)
+
+	iter, err := sto.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	var hashes []plumbing.Hash
+	err = iter.ForEach(func(o plumbing.EncodedObject) error {
+		hashes = append(hashes, o.Hash())
+		return nil
+	})
+	c.Assert(err, IsNil)
+	c.Assert(len(hashes) > 0, Equals, true)
+	for _, h := range hashes {
+		_, err = sto.EncodedObject(plumbing.AnyObject, h)
+		c.Assert(err, IsNil)
+	}
 }
 
 func (s *RepositorySuite) TestRepackObjects(c *C) {
@@ -3277,6 +3291,20 @@ func (s *RepositorySuite) TestRepackObjectsWithNoDelete(c *C) {
 	}
 
 	s.testRepackObjects(c, time.Unix(0, 1), 3)
+}
+
+func (s *RepositorySuite) TestRepackObjectsPackWithoutIdx(c *C) {
+	srcFs := fixtures.ByTag("unpacked").One().DotGit()
+	orphan := "objects/pack/pack-1111111111111111111111111111111111111111.pack"
+	c.Assert(util.WriteFile(srcFs, orphan, nil, 0o666), IsNil)
+
+	r, err := Open(filesystem.NewStorage(srcFs, cache.NewObjectLRUDefault()), srcFs)
+	c.Assert(err, IsNil)
+
+	c.Assert(r.RepackObjects(&RepackConfig{}), IsNil)
+
+	_, err = srcFs.Stat(orphan)
+	c.Assert(err, IsNil)
 }
 
 func ExecuteOnPath(c *C, path string, cmds ...string) error {

@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -55,18 +57,21 @@ func (s *ObjectStorage) requireIndex() error {
 		return nil
 	}
 
-	s.index = make(map[plumbing.Hash]idxfile.Index)
+	index := make(map[plumbing.Hash]idxfile.Index)
 	packs, err := s.dir.ObjectPacks()
 	if err != nil {
 		return err
 	}
 
 	for _, h := range packs {
-		if err := s.loadIdxFile(h); err != nil {
+		idx, err := s.loadIdxFile(h)
+		if err != nil {
 			return err
 		}
+		index[h] = idx
 	}
 
+	s.index = index
 	return nil
 }
 
@@ -75,10 +80,10 @@ func (s *ObjectStorage) Reindex() {
 	s.index = nil
 }
 
-func (s *ObjectStorage) loadIdxFile(h plumbing.Hash) (err error) {
+func (s *ObjectStorage) loadIdxFile(h plumbing.Hash) (_ idxfile.Index, err error) {
 	f, err := s.dir.ObjectPackIdx(h)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer ioutil.CheckClose(f, &err)
@@ -86,16 +91,15 @@ func (s *ObjectStorage) loadIdxFile(h plumbing.Hash) (err error) {
 	idxf := idxfile.NewMemoryIndex()
 	d := idxfile.NewDecoder(f)
 	if err = d.Decode(idxf); err != nil {
-		return err
+		return nil, err
 	}
 
 	if !bytes.Equal(idxf.PackfileChecksum[:], h[:]) {
-		return fmt.Errorf("%w: packfile mismatch: target is %q not %q",
+		return nil, fmt.Errorf("%w: packfile mismatch: target is %q not %q",
 			idxfile.ErrMalformedIdxFile, hex.EncodeToString(idxf.PackfileChecksum[:]), h.String())
 	}
 
-	s.index[h] = idxf
-	return err
+	return idxf, err
 }
 
 func (s *ObjectStorage) NewEncodedObject() plumbing.EncodedObject {
@@ -640,19 +644,19 @@ func (s *ObjectStorage) buildPackfileIters(
 		return nil, err
 	}
 
-	packs, err := s.dir.ObjectPacks()
-	if err != nil {
-		return nil, err
-	}
+	indexes := maps.Clone(s.index)
+	hashes := slices.Collect(maps.Keys(indexes))
+	plumbing.HashesSort(hashes)
+
 	return &lazyPackfilesIter{
-		hashes: packs,
+		hashes: hashes,
 		open: func(h plumbing.Hash) (storer.EncodedObjectIter, error) {
 			pack, err := s.dir.ObjectPack(h)
 			if err != nil {
 				return nil, err
 			}
 			return newPackfileIter(
-				s.dir.Fs(), pack, t, seen, s.index[h],
+				s.dir.Fs(), pack, t, seen, indexes[h],
 				s.objectCache, s.options.KeepDescriptors,
 				s.options.LargeObjectThreshold,
 			)
@@ -906,5 +910,13 @@ func (s *ObjectStorage) ObjectPacks() ([]plumbing.Hash, error) {
 }
 
 func (s *ObjectStorage) DeleteOldObjectPackAndIndex(h plumbing.Hash, t time.Time) error {
-	return s.dir.DeleteOldObjectPackAndIndex(h, t)
+	err := s.dir.DeleteOldObjectPackAndIndex(h, t)
+
+	fs := s.dir.Fs()
+	_, statErr := fs.Stat(fs.Join("objects", "pack", fmt.Sprintf("pack-%s.pack", h)))
+	if os.IsNotExist(statErr) {
+		delete(s.index, h)
+	}
+
+	return err
 }

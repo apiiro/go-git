@@ -1,6 +1,7 @@
 package dotgit
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/objfile"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/hash"
+	"github.com/go-git/go-git/v5/utils/ioutil"
 
 	"github.com/go-git/go-billy/v5"
 )
@@ -95,13 +97,7 @@ func (w *PackWriter) Write(p []byte) (int, error) {
 // Close closes all the file descriptors and save the final packfile, if nothing
 // was written, the tempfiles are deleted without writing a packfile.
 func (w *PackWriter) Close() error {
-	defer func() {
-		if w.Notify != nil && w.writer != nil && w.writer.Finished() {
-			w.Notify(w.checksum, w.writer)
-		}
-
-		close(w.result)
-	}()
+	defer close(w.result)
 
 	if err := w.synced.Close(); err != nil {
 		return err
@@ -123,7 +119,15 @@ func (w *PackWriter) Close() error {
 		return w.clean()
 	}
 
-	return w.save()
+	if err := w.save(); err != nil {
+		return err
+	}
+
+	if w.Notify != nil {
+		w.Notify(w.checksum, w.writer)
+	}
+
+	return nil
 }
 
 func (w *PackWriter) clean() error {
@@ -136,11 +140,16 @@ func (w *PackWriter) save() error {
 	// Pack files are content addressable. Each file is checked
 	// individually — if it already exists on disk, skip creating it.
 	idxPath := fmt.Sprintf("%s.idx", base)
+	packPath := fmt.Sprintf("%s.pack", base)
 	exists, err := fileExists(w.fs, idxPath)
 	if err != nil {
 		return err
 	}
 	if !exists {
+		if err := w.removeDifferentPack(packPath); err != nil {
+			return err
+		}
+
 		idx, err := w.fs.Create(idxPath)
 		if err != nil {
 			return err
@@ -157,7 +166,6 @@ func (w *PackWriter) save() error {
 		fixPermissions(w.fs, idxPath)
 	}
 
-	packPath := fmt.Sprintf("%s.pack", base)
 	exists, err = fileExists(w.fs, packPath)
 	if err != nil {
 		return err
@@ -173,6 +181,73 @@ func (w *PackWriter) save() error {
 	}
 
 	return nil
+}
+
+func (w *PackWriter) removeDifferentPack(path string) error {
+	exists, err := fileExists(w.fs, path)
+	if err != nil || !exists {
+		return err
+	}
+
+	same, err := sameContent(w.fs, w.fw.Name(), path)
+	if err == nil && !same {
+		err = w.fs.Remove(path)
+	}
+	if os.IsNotExist(err) {
+		return nil
+	}
+
+	return err
+}
+
+func sameContent(fs billy.Filesystem, a, b string) (_ bool, err error) {
+	ai, err := fs.Stat(a)
+	if err != nil {
+		return false, err
+	}
+
+	bi, err := fs.Stat(b)
+	if err != nil {
+		return false, err
+	}
+
+	if ai.Size() != bi.Size() {
+		return false, nil
+	}
+
+	af, err := fs.Open(a)
+	if err != nil {
+		return false, err
+	}
+	defer ioutil.CheckClose(af, &err)
+
+	bf, err := fs.Open(b)
+	if err != nil {
+		return false, err
+	}
+	defer ioutil.CheckClose(bf, &err)
+
+	abuf := make([]byte, 32*1024)
+	bbuf := make([]byte, 32*1024)
+	for {
+		an, aerr := io.ReadFull(af, abuf)
+		if aerr != nil && aerr != io.EOF && aerr != io.ErrUnexpectedEOF {
+			return false, aerr
+		}
+
+		bn, berr := io.ReadFull(bf, bbuf)
+		if berr != nil && berr != io.EOF && berr != io.ErrUnexpectedEOF {
+			return false, berr
+		}
+
+		if !bytes.Equal(abuf[:an], bbuf[:bn]) {
+			return false, nil
+		}
+
+		if aerr != nil {
+			return true, nil
+		}
+	}
 }
 
 // fileExists checks whether path already exists as a regular file.
