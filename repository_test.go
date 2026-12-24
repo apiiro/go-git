@@ -3261,6 +3261,20 @@ func (s *RepositorySuite) testRepackObjects(
 	c.Assert(err, IsNil)
 	numPacksEnd := len(packs)
 	c.Assert(numPacksEnd, Equals, expectedPacks)
+
+	iter, err := sto.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	var hashes []plumbing.Hash
+	err = iter.ForEach(func(o plumbing.EncodedObject) error {
+		hashes = append(hashes, o.Hash())
+		return nil
+	})
+	c.Assert(err, IsNil)
+	c.Assert(len(hashes) > 0, Equals, true)
+	for _, h := range hashes {
+		_, err = sto.EncodedObject(plumbing.AnyObject, h)
+		c.Assert(err, IsNil)
+	}
 }
 
 func (s *RepositorySuite) TestRepackObjects(c *C) {

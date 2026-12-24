@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -55,7 +57,7 @@ func (s *ObjectStorage) requireIndex() error {
 		return nil
 	}
 
-	s.index = make(map[plumbing.Hash]idxfile.Index)
+	index := make(map[plumbing.Hash]idxfile.Index)
 	packs, err := s.dir.ObjectPacks()
 	if err != nil {
 		return err
@@ -66,9 +68,10 @@ func (s *ObjectStorage) requireIndex() error {
 		if err != nil {
 			return err
 		}
-		s.index[h] = idx
+		index[h] = idx
 	}
 
+	s.index = index
 	return nil
 }
 
@@ -632,24 +635,12 @@ func (s *ObjectStorage) buildPackfileIters(
 		return nil, err
 	}
 
-	packs, err := s.dir.ObjectPacks()
-	if err != nil {
-		return nil, err
-	}
-
-	indexes := make(map[plumbing.Hash]idxfile.Index, len(packs))
-	for _, h := range packs {
-		idx, ok := s.index[h]
-		if !ok {
-			if idx, err = s.loadIdxFile(h); err != nil {
-				return nil, err
-			}
-		}
-		indexes[h] = idx
-	}
+	indexes := maps.Clone(s.index)
+	hashes := slices.Collect(maps.Keys(indexes))
+	plumbing.HashesSort(hashes)
 
 	return &lazyPackfilesIter{
-		hashes: packs,
+		hashes: hashes,
 		open: func(h plumbing.Hash) (storer.EncodedObjectIter, error) {
 			pack, err := s.dir.ObjectPack(h)
 			if err != nil {
@@ -910,5 +901,13 @@ func (s *ObjectStorage) ObjectPacks() ([]plumbing.Hash, error) {
 }
 
 func (s *ObjectStorage) DeleteOldObjectPackAndIndex(h plumbing.Hash, t time.Time) error {
-	return s.dir.DeleteOldObjectPackAndIndex(h, t)
+	err := s.dir.DeleteOldObjectPackAndIndex(h, t)
+
+	fs := s.dir.Fs()
+	_, statErr := fs.Stat(fs.Join("objects", "pack", fmt.Sprintf("pack-%s.pack", h)))
+	if os.IsNotExist(statErr) {
+		delete(s.index, h)
+	}
+
+	return err
 }

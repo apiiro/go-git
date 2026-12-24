@@ -97,13 +97,7 @@ func (w *PackWriter) Write(p []byte) (int, error) {
 // Close closes all the file descriptors and save the final packfile, if nothing
 // was written, the tempfiles are deleted without writing a packfile.
 func (w *PackWriter) Close() error {
-	defer func() {
-		if w.Notify != nil && w.writer != nil && w.writer.Finished() {
-			w.Notify(w.checksum, w.writer)
-		}
-
-		close(w.result)
-	}()
+	defer close(w.result)
 
 	if err := w.synced.Close(); err != nil {
 		return err
@@ -125,7 +119,15 @@ func (w *PackWriter) Close() error {
 		return w.clean()
 	}
 
-	return w.save()
+	if err := w.save(); err != nil {
+		return err
+	}
+
+	if w.Notify != nil {
+		w.Notify(w.checksum, w.writer)
+	}
+
+	return nil
 }
 
 func (w *PackWriter) clean() error {
