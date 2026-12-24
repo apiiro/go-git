@@ -61,7 +61,6 @@ type MemoryIndex struct {
 
 	offsetHash      map[int64]plumbing.Hash
 	offsetBuildOnce sync.Once
-	mu              sync.RWMutex
 }
 
 var _ Index = (*MemoryIndex)(nil)
@@ -132,14 +131,6 @@ func (idx *MemoryIndex) FindOffset(h plumbing.Hash) (int64, error) {
 		return 0, err
 	}
 
-	// Save the offset for reverse lookup
-	idx.mu.Lock()
-	if idx.offsetHash == nil {
-		idx.offsetHash = make(map[int64]plumbing.Hash)
-	}
-	idx.offsetHash[int64(offset)] = h
-	idx.mu.Unlock()
-
 	return int64(offset), nil
 }
 
@@ -189,9 +180,7 @@ func (idx *MemoryIndex) FindHash(o int64) (plumbing.Hash, error) {
 		return plumbing.ZeroHash, genErr
 	}
 
-	idx.mu.RLock()
 	hash, ok = idx.offsetHash[o]
-	idx.mu.RUnlock()
 
 	if !ok {
 		return plumbing.ZeroHash, plumbing.ErrObjectNotFound
@@ -224,9 +213,7 @@ func (idx *MemoryIndex) genOffsetHash() error {
 		}
 	}
 
-	idx.mu.Lock()
 	idx.offsetHash = offsetHash
-	idx.mu.Unlock()
 
 	return nil
 }

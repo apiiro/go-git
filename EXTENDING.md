@@ -62,7 +62,7 @@ Some internal implementations enables code reuse amongst the different transport
 
 Several different operations across `go-git` lean on caching of objects in order to achieve optimal performance. The caching functionality is defined by the [cache.Object interface](plumbing/cache/common.go#L17).
 
-Two built-in implementations are `cache.ObjectLRU` and `cache.BufferLRU`. However, the caching functionality can be customized by implementing the interface `cache.Object` interface.
+Two built-in implementations are `cache.ObjectLRU` and `cache.BufferLRU`. However, the caching functionality can be customized by implementing the interface `cache.Object` interface. A custom cache that does not also implement `cache.ObjectByOffset` is paired with a separate default-sized cache for the delta bases looked up by pack offset.
 
 ## Hash
 

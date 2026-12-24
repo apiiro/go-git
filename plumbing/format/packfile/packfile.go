@@ -45,6 +45,10 @@ type Packfile struct {
 	largeObjectThreshold int64
 }
 
+type offsetObject struct {
+	plumbing.MemoryObject
+}
+
 // NewPackfileWithCache creates a new Packfile with the given object cache.
 // If the filesystem is provided, the packfile will return FSObjects, otherwise
 // it will return MemoryObjects.
@@ -52,7 +56,7 @@ func NewPackfileWithCache(
 	index idxfile.Index,
 	fs billy.Filesystem,
 	file billy.File,
-	cache cache.Object,
+	objectCache cache.Object,
 	largeObjectThreshold int64,
 ) *Packfile {
 	s := NewScanner(file)
@@ -61,7 +65,7 @@ func NewPackfileWithCache(
 		fs,
 		file,
 		s,
-		cache,
+		cache.WithOffsets(objectCache),
 		make(map[int64]plumbing.ObjectType),
 		largeObjectThreshold,
 	}
@@ -194,19 +198,55 @@ func (p *Packfile) getObjectType(h *ObjectHeader) (typ plumbing.ObjectType, err 
 }
 
 func (p *Packfile) objectAtOffset(offset int64, hash plumbing.Hash) (plumbing.EncodedObject, error) {
-	if obj, ok := p.cacheGet(hash); ok {
+	if obj, ok := p.cachedObject(offset, hash); ok {
 		return obj, nil
 	}
 
-	h, err := p.objectHeaderAtOffset(offset)
+	h, err := p.entryHeaderAtOffset(offset)
 	if err != nil {
-		if err == io.EOF || isInvalid(err) {
-			return nil, plumbing.ErrObjectNotFound
-		}
 		return nil, err
 	}
 
 	return p.getNextObject(h, hash)
+}
+
+func (p *Packfile) baseAtOffset(offset int64) (plumbing.EncodedObject, error) {
+	if base, ok := p.offsetCacheGet(offset); ok {
+		return base, nil
+	}
+
+	h, err := p.entryHeaderAtOffset(offset)
+	if err != nil {
+		return nil, err
+	}
+
+	return p.getNextMemoryObject(h, plumbing.ZeroHash)
+}
+
+func (p *Packfile) entryHeaderAtOffset(offset int64) (*ObjectHeader, error) {
+	h, err := p.objectHeaderAtOffset(offset)
+	if err == io.EOF || isInvalid(err) {
+		return nil, plumbing.ErrObjectNotFound
+	}
+
+	return h, err
+}
+
+func (p *Packfile) cachedObject(offset int64, hash plumbing.Hash) (plumbing.EncodedObject, bool) {
+	if obj, ok := p.cacheGet(hash); ok {
+		return obj, true
+	}
+
+	base, ok := p.offsetCacheGet(offset)
+	if !ok {
+		return nil, false
+	}
+
+	obj := base.MemoryObject
+	obj.SetHash(hash)
+	p.cachePut(&obj)
+
+	return &obj, true
 }
 
 func (p *Packfile) getNextObject(h *ObjectHeader, hash plumbing.Hash) (plumbing.EncodedObject, error) {
@@ -241,13 +281,17 @@ func (p *Packfile) getNextObject(h *ObjectHeader, hash plumbing.Hash) (plumbing.
 			return nil, err
 		}
 		if size <= smallObjectThreshold {
-			var obj = new(plumbing.MemoryObject)
+			var entry = new(offsetObject)
+			var obj = &entry.MemoryObject
 			obj.SetHash(hash)
 			obj.SetSize(size)
 			if h.Type == plumbing.REFDeltaObject {
 				err = p.fillREFDeltaObjectContentWithDelta(obj, h.Reference, delta)
 			} else {
 				err = p.fillOFSDeltaObjectContentWithDelta(obj, h.OffsetReference, delta)
+			}
+			if err == nil {
+				p.offsetCachePut(h.Offset, entry)
 			}
 			return obj, err
 		}
@@ -341,10 +385,15 @@ func (p *Packfile) getReaderDirect(h *ObjectHeader) (io.ReadCloser, error) {
 // index, or ZeroHash when unknown; setting it spares the delta base cache from hashing the
 // whole content to key it, which dominates the cost of resolving long chains of large objects.
 func (p *Packfile) getNextMemoryObject(h *ObjectHeader, hash plumbing.Hash) (plumbing.EncodedObject, error) {
-	var obj = new(plumbing.MemoryObject)
-	obj.SetHash(hash)
-	obj.SetSize(h.Length)
-	obj.SetType(h.Type)
+	var entry = new(offsetObject)
+	entry.SetHash(hash)
+	entry.SetSize(h.Length)
+	entry.SetType(h.Type)
+
+	var obj plumbing.EncodedObject = entry
+	if !hash.IsZero() {
+		obj = &entry.MemoryObject
+	}
 
 	var err error
 	switch h.Type {
@@ -363,6 +412,7 @@ func (p *Packfile) getNextMemoryObject(h *ObjectHeader, hash plumbing.Hash) (plu
 	}
 
 	p.offsetToType[h.Offset] = obj.Type()
+	p.offsetCachePut(h.Offset, entry)
 
 	return obj, nil
 }
@@ -447,12 +497,7 @@ func (p *Packfile) fillOFSDeltaObjectContent(obj plumbing.EncodedObject, offset 
 }
 
 func (p *Packfile) readOFSDeltaObjectContent(h *ObjectHeader, deltaRC io.Reader) (io.ReadCloser, error) {
-	hash, err := p.FindHash(h.OffsetReference)
-	if err != nil {
-		return nil, err
-	}
-
-	base, err := p.objectAtOffset(h.OffsetReference, hash)
+	base, err := p.baseAtOffset(h.OffsetReference)
 	if err != nil {
 		return nil, err
 	}
@@ -461,12 +506,7 @@ func (p *Packfile) readOFSDeltaObjectContent(h *ObjectHeader, deltaRC io.Reader)
 }
 
 func (p *Packfile) fillOFSDeltaObjectContentWithDelta(obj plumbing.EncodedObject, offset int64, delta []byte) error {
-	hash, err := p.FindHash(offset)
-	if err != nil {
-		return err
-	}
-
-	base, err := p.objectAtOffset(offset, hash)
+	base, err := p.baseAtOffset(offset)
 	if err != nil {
 		return err
 	}
@@ -491,7 +531,48 @@ func (p *Packfile) cachePut(obj plumbing.EncodedObject) {
 		return
 	}
 
+	if _, ok := obj.(*offsetObject); ok {
+		return
+	}
+
 	p.deltaBaseCache.Put(obj)
+}
+
+func (p *Packfile) offsetCache() (cache.ObjectByOffset, plumbing.Hash, bool) {
+	c, ok := p.deltaBaseCache.(cache.ObjectByOffset)
+	if !ok {
+		return nil, plumbing.ZeroHash, false
+	}
+
+	if idx, ok := p.Index.(*idxfile.MemoryIndex); ok && idx.PackfileChecksum != plumbing.ZeroHash {
+		return c, idx.PackfileChecksum, true
+	}
+
+	id, err := p.ID()
+
+	return c, id, err == nil
+}
+
+func (p *Packfile) offsetCacheGet(offset int64) (*offsetObject, bool) {
+	c, pack, ok := p.offsetCache()
+	if !ok {
+		return nil, false
+	}
+
+	obj, ok := c.GetByOffset(pack, offset)
+	if !ok {
+		return nil, false
+	}
+
+	entry, ok := obj.(*offsetObject)
+
+	return entry, ok
+}
+
+func (p *Packfile) offsetCachePut(offset int64, entry *offsetObject) {
+	if c, pack, ok := p.offsetCache(); ok {
+		c.PutByOffset(pack, offset, entry)
+	}
 }
 
 // GetAll returns an iterator with all encoded objects in the packfile.
@@ -580,7 +661,7 @@ func (i *objectIter) Next() (plumbing.EncodedObject, error) {
 				if typ != i.typ {
 					continue
 				}
-			} else if obj, ok := i.p.cacheGet(e.Hash); ok {
+			} else if obj, ok := i.p.cachedObject(int64(e.Offset), e.Hash); ok {
 				if obj.Type() != i.typ {
 					i.p.offsetToType[int64(e.Offset)] = obj.Type()
 					continue

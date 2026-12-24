@@ -66,6 +66,14 @@ func (o *FSObject) Reader() (io.ReadCloser, error) {
 	}
 
 	p := NewPackfileWithCache(o.index, nil, f, o.cache, o.largeObjectThreshold)
+	if obj, ok := p.cachedObject(o.offset, o.hash); ok && obj != o {
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+
+		return obj.Reader()
+	}
+
 	if o.largeObjectThreshold > 0 && o.size > o.largeObjectThreshold {
 		// We have a big object
 		h, err := p.objectHeaderAtOffset(o.offset)

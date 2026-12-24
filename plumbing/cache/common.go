@@ -25,6 +25,38 @@ type Object interface {
 	Clear()
 }
 
+type ObjectByOffset interface {
+	Object
+	GetByOffset(pack plumbing.Hash, offset int64) (plumbing.EncodedObject, bool)
+	PutByOffset(pack plumbing.Hash, offset int64, o plumbing.EncodedObject)
+}
+
+func WithOffsets(c Object) Object {
+	if _, ok := c.(ObjectByOffset); ok || c == nil {
+		return c
+	}
+
+	return &objectWithOffsets{Object: c, offsets: NewObjectLRUDefault()}
+}
+
+type objectWithOffsets struct {
+	Object
+	offsets *ObjectLRU
+}
+
+func (c *objectWithOffsets) GetByOffset(pack plumbing.Hash, offset int64) (plumbing.EncodedObject, bool) {
+	return c.offsets.GetByOffset(pack, offset)
+}
+
+func (c *objectWithOffsets) PutByOffset(pack plumbing.Hash, offset int64, o plumbing.EncodedObject) {
+	c.offsets.PutByOffset(pack, offset, o)
+}
+
+func (c *objectWithOffsets) Clear() {
+	c.Object.Clear()
+	c.offsets.Clear()
+}
+
 // Buffer is an interface to a buffer cache.
 type Buffer interface {
 	// Put puts a buffer into the cache. If the buffer is already in the cache,

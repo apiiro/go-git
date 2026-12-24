@@ -45,7 +45,7 @@ func NewObjectStorage(dir *dotgit.DotGit, objectCache cache.Object) *ObjectStora
 func NewObjectStorageWithOptions(dir *dotgit.DotGit, objectCache cache.Object, ops Options) *ObjectStorage {
 	return &ObjectStorage{
 		options:     ops,
-		objectCache: objectCache,
+		objectCache: cache.WithOffsets(objectCache),
 		dir:         dir,
 	}
 }
@@ -294,14 +294,8 @@ func (s *ObjectStorage) encodedObjectSizeFromPackfile(h plumbing.Hash) (
 	}
 
 	idx := s.index[pack]
-	hash, err := idx.FindHash(offset)
-	if err == nil {
-		obj, ok := s.objectCache.Get(hash)
-		if ok {
-			return obj.Size(), nil
-		}
-	} else if err != nil && err != plumbing.ErrObjectNotFound {
-		return 0, err
+	if obj, ok := s.objectCache.Get(h); ok {
+		return obj.Size(), nil
 	}
 
 	p, err := s.packfile(idx, pack)
@@ -487,26 +481,7 @@ func (s *ObjectStorage) getFromPackfile(h plumbing.Hash, canBeDelta bool) (
 		return s.decodeDeltaObjectAt(p, offset, hash)
 	}
 
-	return s.decodeObjectAt(p, offset)
-}
-
-func (s *ObjectStorage) decodeObjectAt(
-	p *packfile.Packfile,
-	offset int64,
-) (plumbing.EncodedObject, error) {
-	hash, err := p.FindHash(offset)
-	if err == nil {
-		obj, ok := s.objectCache.Get(hash)
-		if ok {
-			return obj, nil
-		}
-	}
-
-	if err != nil && err != plumbing.ErrObjectNotFound {
-		return nil, err
-	}
-
-	return p.GetByOffset(offset)
+	return p.Get(hash)
 }
 
 func (s *ObjectStorage) decodeDeltaObjectAt(
@@ -531,7 +506,7 @@ func (s *ObjectStorage) decodeDeltaObjectAt(
 			return nil, err
 		}
 	default:
-		return s.decodeObjectAt(p, offset)
+		return p.Get(hash)
 	}
 
 	obj := &plumbing.MemoryObject{}
