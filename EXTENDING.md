@@ -76,3 +76,5 @@ The default hash functions can be changed by calling `hash.RegisterHash`.
 ```
 
 New `SHA1` or `SHA256` hash functions that implement the `hash.RegisterHash` interface can be registered by calling `RegisterHash`.
+
+The checksum at the end of a pack index (`.idx`) file is verified with Go's `crypto/sha1`, not with the registered `SHA1` function, except in FIPS 140-only mode.
