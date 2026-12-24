@@ -33,8 +33,9 @@ type packOffset struct {
 	offset int64
 }
 
-// NewObjectLRU creates a new ObjectLRU with the given maximum size. The maximum
-// size will never be exceeded.
+// NewObjectLRU creates a new ObjectLRU with the given maximum size. Objects
+// cached by hash and objects cached by offset are each kept within the maximum
+// size.
 func NewObjectLRU(maxSize FileSize) *ObjectLRU {
 	return &ObjectLRU{MaxSize: maxSize}
 }

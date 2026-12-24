@@ -28,7 +28,7 @@ func BuildChainPack(t *testing.T, links ...ChainLink) []byte {
 	for i, link := range links {
 		object := testPackObject{typ: link.Type, content: link.Content}
 		if link.Type.IsDelta() {
-			previous := links[i-1].Content
+			previous := links[cmp.Or(i, len(links))-1].Content
 			object.content = link.Delta
 			if object.content == nil {
 				object.content = DiffDelta(previous, link.Content)

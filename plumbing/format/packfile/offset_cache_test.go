@@ -69,6 +69,9 @@ func indexOf(t *testing.T, pack []byte, hashes []plumbing.Hash) *idxfile.MemoryI
 	writer := new(idxfile.Writer)
 	require.NoError(t, writer.OnHeader(uint32(len(hashes))))
 	for i, offset := range packfile.EntryOffsets(t, pack) {
+		if hashes[i].IsZero() {
+			continue
+		}
 		require.NoError(t, writer.OnInflatedObjectContent(hashes[i], offset, 0, nil))
 	}
 	require.NoError(t, writer.OnFooter(plumbing.Hash(pack[len(pack)-hash.Size:])))
@@ -611,6 +614,75 @@ func TestMisplacedBaseIsRejected(t *testing.T) {
 	}
 }
 
+func TestReferenceDeltaCycleIsRejected(t *testing.T) {
+	for name, repeat := range map[string]int{"below 16KiB": 1, "above 16KiB": 2000} {
+		content := bytes.Repeat([]byte("delta cycle\n"), repeat)
+		chain := buildBlobChain(t,
+			packfile.ChainLink{Type: plumbing.REFDeltaObject, Content: content},
+			packfile.ChainLink{Type: plumbing.OFSDeltaObject, Content: append(bytes.Clone(content), "top\n"...)})
+		cycle := packfile.ErrInvalidObject.AddDetails("reference delta cycle at %s", chain.hashes[1]).Error()
+
+		for indexed, hashes := range map[string][]plumbing.Hash{
+			"both indexed":      chain.hashes,
+			"first not indexed": {plumbing.ZeroHash, chain.hashes[1]},
+		} {
+			for _, onDisk := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/fs %t", name, indexed, onDisk), func(t *testing.T) {
+					fs := memfs.New()
+					file := packOnDisk(t, fs, chain.pack)
+					if !onDisk {
+						fs = nil
+					}
+					p := packfile.NewPackfile(indexOf(t, chain.pack, hashes), fs, file, 0)
+
+					for range 2 {
+						_, err := p.Get(chain.hashes[1])
+						require.EqualError(t, err, cycle)
+					}
+
+					iter, err := p.GetByType(plumbing.BlobObject)
+					require.NoError(t, err)
+					err = iter.ForEach(func(plumbing.EncodedObject) error { return nil })
+					require.EqualError(t, err, cycle)
+				})
+			}
+		}
+	}
+}
+
+func TestBaseWithWrongLengthIsRejectedInEitherReadOrder(t *testing.T) {
+	for name, content := range map[string][]byte{"with content": []byte("wrong length base\n"), "empty": {}} {
+		chain := buildBlobChain(t,
+			packfile.ChainLink{Type: plumbing.BlobObject, Content: content},
+			packfile.ChainLink{Type: plumbing.OFSDeltaObject, Content: append(bytes.Clone(content), "top\n"...)})
+		index := indexOf(t, chain.pack, chain.hashes)
+		chain.pack[packfile.EntryOffsets(t, chain.pack)[0]]++
+
+		for _, onDisk := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/fs %t", name, onDisk), func(t *testing.T) {
+				open := func() *packfile.Packfile {
+					fs := memfs.New()
+					file := packOnDisk(t, fs, chain.pack)
+					if !onDisk {
+						fs = nil
+					}
+					return packfile.NewPackfile(index, fs, file, 0)
+				}
+
+				_, err := open().Get(chain.hashes[1])
+				require.ErrorIs(t, err, packfile.ErrInflatedSizeMismatch)
+
+				p := open()
+				base, err := p.Get(chain.hashes[0])
+				require.NoError(t, err)
+				require.Equal(t, content, readAll(t, base))
+				_, err = p.Get(chain.hashes[1])
+				require.ErrorIs(t, err, packfile.ErrInflatedSizeMismatch)
+			})
+		}
+	}
+}
+
 func TestBaseReadByHashStaysCachedByOffset(t *testing.T) {
 	chain := newBlobChain(t, "kept", 4*1024, ofsChain(6)...)
 	leaf := len(chain.links) - 1
@@ -707,31 +779,49 @@ func TestConcurrentReadsByHashShareOneCache(t *testing.T) {
 	chain := newBlobChain(t, "race", 1024,
 		plumbing.OFSDeltaObject, plumbing.OFSDeltaObject, plumbing.OFSDeltaObject)
 	index := indexOf(t, chain.pack, chain.hashes)
-	shared := cache.WithOffsets(forgetfulCache{})
 	fs := memfs.New()
 	packOnDisk(t, fs, chain.pack)
-	open := func() *packfile.Packfile {
-		file, err := fs.Open(plumbing.Hash(index.PackfileChecksum).String() + ".pack")
-		require.NoError(t, err)
-		return packfile.NewPackfileWithCache(index, nil, file, shared, 0)
-	}
-	_, err := open().Get(chain.hashes[3])
-	require.NoError(t, err)
+	twoObjects := cache.FileSize(2 * len(chain.links[3].Content))
 
-	var wg sync.WaitGroup
-	for worker := range 8 {
-		p, i := open(), worker%len(chain.links)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range 50 {
-				obj, err := p.Get(chain.hashes[i])
-				if err != nil || obj.Hash() != chain.hashes[i] || obj.Size() != int64(len(chain.links[i].Content)) {
-					t.Errorf("read %d: %v", i, err)
-					return
-				}
+	for name, shared := range map[string]cache.ObjectByOffset{
+		"every read hits": cache.WithOffsets(forgetfulCache{}),
+		"reads evict":     cache.WithOffsets(cache.NewObjectLRU(twoObjects)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			open := func() *packfile.Packfile {
+				file, err := fs.Open(plumbing.Hash(index.PackfileChecksum).String() + ".pack")
+				require.NoError(t, err)
+				return packfile.NewPackfileWithCache(index, nil, file, shared, 0)
 			}
-		}()
+			_, err := open().Get(chain.hashes[3])
+			require.NoError(t, err)
+
+			var wg sync.WaitGroup
+			for worker := range 8 {
+				p, i := open(), worker%len(chain.links)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 50 {
+						obj, err := p.Get(chain.hashes[i])
+						if err != nil || obj.Hash() != chain.hashes[i] || obj.Size() != int64(len(chain.links[i].Content)) {
+							t.Errorf("read %d: %v", i, err)
+							return
+						}
+						reader, err := obj.Reader()
+						if err != nil {
+							t.Errorf("open %d: %v", i, err)
+							return
+						}
+						content, err := io.ReadAll(reader)
+						if err != nil || !bytes.Equal(content, chain.links[i].Content) {
+							t.Errorf("content of %d differs: %v", i, err)
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		})
 	}
-	wg.Wait()
 }

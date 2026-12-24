@@ -42,6 +42,7 @@ type Packfile struct {
 	s                    *Scanner
 	deltaBaseCache       cache.ObjectByOffset
 	offsetToType         map[int64]plumbing.ObjectType
+	resolving            map[plumbing.Hash]struct{}
 	largeObjectThreshold int64
 	packID               *plumbing.Hash
 }
@@ -68,6 +69,7 @@ func NewPackfileWithCache(
 		s,
 		cache.WithOffsets(objectCache),
 		make(map[int64]plumbing.ObjectType),
+		make(map[plumbing.Hash]struct{}),
 		largeObjectThreshold,
 		nil,
 	}
@@ -169,6 +171,11 @@ func (p *Packfile) getObjectType(h *ObjectHeader) (typ plumbing.ObjectType, err 
 	case plumbing.REFDeltaObject, plumbing.OFSDeltaObject:
 		var offset int64
 		if h.Type == plumbing.REFDeltaObject {
+			if err = p.markResolving(h.Reference); err != nil {
+				return
+			}
+			defer delete(p.resolving, h.Reference)
+
 			offset, err = p.FindOffset(h.Reference)
 			if err != nil {
 				return
@@ -403,10 +410,13 @@ func (p *Packfile) getNextMemoryObject(h *ObjectHeader, hash plumbing.Hash) (plu
 	}
 
 	var err error
+	var mismatched bool
 	switch h.Type {
 	case plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject:
-		err = p.fillRegularObjectContent(obj)
-		if err == nil && hash.IsZero() && obj.Size() != h.Length {
+		var inflated int64
+		inflated, err = p.fillRegularObjectContent(obj)
+		mismatched = inflated != h.Length
+		if err == nil && mismatched && hash.IsZero() {
 			err = ErrInflatedSizeMismatch
 		}
 	case plumbing.REFDeltaObject:
@@ -422,23 +432,25 @@ func (p *Packfile) getNextMemoryObject(h *ObjectHeader, hash plumbing.Hash) (plu
 	}
 
 	p.offsetToType[h.Offset] = obj.Type()
-	p.offsetCachePut(h.Offset, entry)
+	if !mismatched {
+		p.offsetCachePut(h.Offset, entry)
+	}
 
 	return obj, nil
 }
 
-func (p *Packfile) fillRegularObjectContent(obj plumbing.EncodedObject) (err error) {
+func (p *Packfile) fillRegularObjectContent(obj plumbing.EncodedObject) (n int64, err error) {
 	w, err := obj.Writer()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	defer ioutil.CheckClose(w, &err)
 
-	_, _, err = p.s.NextObject(w)
+	n, _, err = p.s.NextObject(w)
 	p.cachePut(obj)
 
-	return err
+	return n, err
 }
 
 // readDelta reads the pending delta object's data into a new slice rather than a pooled
@@ -466,28 +478,18 @@ func (p *Packfile) fillREFDeltaObjectContent(obj plumbing.EncodedObject, ref plu
 }
 
 func (p *Packfile) readREFDeltaObjectContent(h *ObjectHeader, deltaRC io.Reader) (io.ReadCloser, error) {
-	var err error
-
-	base, ok := p.cacheGet(h.Reference)
-	if !ok {
-		base, err = p.Get(h.Reference)
-		if err != nil {
-			return nil, err
-		}
+	base, err := p.refBase(h.Reference)
+	if err != nil {
+		return nil, err
 	}
 
 	return ReaderFromDelta(base, deltaRC)
 }
 
 func (p *Packfile) fillREFDeltaObjectContentWithDelta(obj plumbing.EncodedObject, ref plumbing.Hash, delta []byte) error {
-	var err error
-
-	base, ok := p.cacheGet(ref)
-	if !ok {
-		base, err = p.Get(ref)
-		if err != nil {
-			return err
-		}
+	base, err := p.refBase(ref)
+	if err != nil {
+		return err
 	}
 
 	obj.SetType(base.Type())
@@ -495,6 +497,28 @@ func (p *Packfile) fillREFDeltaObjectContentWithDelta(obj plumbing.EncodedObject
 	p.cachePut(obj)
 
 	return err
+}
+
+func (p *Packfile) refBase(ref plumbing.Hash) (plumbing.EncodedObject, error) {
+	if base, ok := p.cacheGet(ref); ok {
+		return base, nil
+	}
+
+	if err := p.markResolving(ref); err != nil {
+		return nil, err
+	}
+	defer delete(p.resolving, ref)
+
+	return p.Get(ref)
+}
+
+func (p *Packfile) markResolving(ref plumbing.Hash) error {
+	if _, ok := p.resolving[ref]; ok {
+		return ErrInvalidObject.AddDetails("reference delta cycle at %s", ref)
+	}
+	p.resolving[ref] = struct{}{}
+
+	return nil
 }
 
 func (p *Packfile) fillOFSDeltaObjectContent(obj plumbing.EncodedObject, offset int64) error {
