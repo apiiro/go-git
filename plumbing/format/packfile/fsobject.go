@@ -50,14 +50,10 @@ func NewFSObject(
 
 // Reader implements the plumbing.EncodedObject interface.
 func (o *FSObject) Reader() (io.ReadCloser, error) {
-	obj, ok := o.cache.Get(o.hash)
-	if ok && obj != o {
-		reader, err := obj.Reader()
-		if err != nil {
-			return nil, err
+	if !o.hash.IsZero() {
+		if obj, ok := o.cache.Get(o.hash); ok && obj != o {
+			return obj.Reader()
 		}
-
-		return reader, nil
 	}
 
 	f, err := o.fs.Open(o.path)
@@ -66,6 +62,14 @@ func (o *FSObject) Reader() (io.ReadCloser, error) {
 	}
 
 	p := NewPackfileWithCache(o.index, nil, f, o.cache, o.largeObjectThreshold)
+	if obj, ok := p.cachedByOffset(o.offset, o.hash); ok {
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+
+		return obj.Reader()
+	}
+
 	if o.largeObjectThreshold > 0 && o.size > o.largeObjectThreshold {
 		// We have a big object
 		h, err := p.objectHeaderAtOffset(o.offset)
