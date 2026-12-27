@@ -1,6 +1,7 @@
 package dotgit
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -236,6 +237,72 @@ func TestPackWriterExistingReadOnly(t *testing.T) {
 			require.NoError(t, err)
 			assert.True(t, ro, "recreated %q is not read-only", idxPath)
 		})
+	}
+}
+
+func TestPackWriterReplacesDifferentPackWithoutIdx(t *testing.T) {
+	t.Parallel()
+
+	f := fixtures.Basic().One()
+	want, err := io.ReadAll(f.Packfile())
+	require.NoError(t, err)
+
+	changed := append([]byte(nil), want...)
+	changed[len(changed)/2] ^= 0xff
+
+	for _, leftover := range []struct {
+		name     string
+		pack     []byte
+		mode     os.FileMode
+		withIdx  bool
+		wantPack []byte
+	}{
+		{"empty", nil, 0o444, false, want},
+		{"truncated", want[:len(want)/2], 0o444, false, want},
+		{"one byte changed", changed, 0o444, false, want},
+		{"identical", want, 0o644, false, want},
+		{"idx exists", want[:len(want)/2], 0o444, true, want[:len(want)/2]},
+	} {
+		for _, tc := range []struct {
+			name string
+			fs   billy.Filesystem
+		}{
+			{"BoundOS", osfs.New(t.TempDir(), osfs.WithBoundOS())},
+			{"ChrootOS", osfs.New(t.TempDir(), osfs.WithChrootOS())},
+		} {
+			t.Run(leftover.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				dot := New(tc.fs)
+				require.NoError(t, dot.Initialize())
+
+				pfPath := filepath.Join("objects", "pack", fmt.Sprintf("pack-%s.pack", f.PackfileHash))
+				idxPath := filepath.Join("objects", "pack", fmt.Sprintf("pack-%s.idx", f.PackfileHash))
+
+				require.NoError(t, util.WriteFile(tc.fs, pfPath, leftover.pack, leftover.mode))
+				if leftover.withIdx {
+					require.NoError(t, util.WriteFile(tc.fs, idxPath, []byte("idx"), 0o444))
+				}
+
+				w, err := dot.NewObjectPack()
+				require.NoError(t, err)
+
+				_, err = io.Copy(w, f.Packfile())
+				require.NoError(t, err)
+				require.NoError(t, w.Close())
+
+				got, err := util.ReadFile(tc.fs, pfPath)
+				require.NoError(t, err)
+				assert.True(t, bytes.Equal(leftover.wantPack, got), "unexpected content in %q: %d bytes", pfPath, len(got))
+
+				ro, err := isReadOnly(tc.fs, pfPath)
+				require.NoError(t, err)
+				assert.Equal(t, leftover.mode == 0o444, ro)
+
+				_, err = tc.fs.Lstat(idxPath)
+				require.NoError(t, err)
+			})
+		}
 	}
 }
 

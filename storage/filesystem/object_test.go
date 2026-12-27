@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
@@ -91,6 +92,211 @@ func (s *FsSuite) TestMismatchIdxFile(c *C) {
 	obj, err := o.EncodedObject(plumbing.AnyObject, expected)
 	c.Assert(obj, IsNil)
 	c.Assert(err, ErrorMatches, "malformed IDX file: packfile mismatch: .*")
+}
+
+func (s *FsSuite) TestCorruptIdxFile(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	fs := f.DotGit()
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+
+	idxPath := fmt.Sprintf("objects/pack/pack-%s.idx", f.PackfileHash)
+	original, err := util.ReadFile(fs, idxPath)
+	c.Assert(err, IsNil)
+	c.Assert(util.WriteFile(fs, idxPath, []byte("not an index"), 0o600), IsNil)
+
+	valid := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+	_, err = o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, ErrorMatches, "malformed IDX file.*")
+	_, err = o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, ErrorMatches, "malformed IDX file.*")
+
+	_, err = o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, ErrorMatches, "malformed IDX file.*")
+
+	c.Assert(util.WriteFile(fs, idxPath, original, 0o600), IsNil)
+	_, err = o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, IsNil)
+}
+
+func (s *FsSuite) TestIdxRemovedAfterListing(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	fs := f.DotGit()
+	dg := dotgit.NewWithOptions(fs, dotgit.Options{ExclusiveAccess: true})
+	o := NewObjectStorage(dg, cache.NewObjectLRUDefault())
+
+	packs, err := dg.ObjectPacks()
+	c.Assert(err, IsNil)
+	c.Assert(packs, HasLen, 1)
+	c.Assert(fs.Remove(fmt.Sprintf("objects/pack/pack-%s.idx", f.PackfileHash)), IsNil)
+
+	_, err = o.EncodedObject(plumbing.AnyObject, plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"))
+	c.Assert(err, Equals, dotgit.ErrPackfileNotFound)
+	_, err = o.EncodedObject(plumbing.AnyObject, plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"))
+	c.Assert(err, Equals, dotgit.ErrPackfileNotFound)
+}
+
+func (s *FsSuite) TestPackWithoutIdx(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	orphan := fixtures.ByTag("packfile").ByTag("standalone").One()
+	valid := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+	orphaned := plumbing.NewHash("a771b1e94141480861332fd0e4684d33071306c6")
+
+	for _, exclusive := range []bool{false, true} {
+		fs := f.DotGit()
+		copyFile(c, filepath.Join(fs.Root(), "objects", "pack"),
+			fmt.Sprintf("pack-%s.pack", orphan.PackfileHash), orphan.Packfile())
+		o := NewObjectStorage(dotgit.NewWithOptions(fs, dotgit.Options{ExclusiveAccess: exclusive}), cache.NewObjectLRUDefault())
+
+		obj, err := o.EncodedObject(plumbing.AnyObject, valid)
+		c.Assert(err, IsNil)
+		c.Assert(obj.Hash(), Equals, valid)
+		_, err = o.EncodedObjectSize(valid)
+		c.Assert(err, IsNil)
+		hashes, err := o.HashesWithPrefix(valid[:8])
+		c.Assert(err, IsNil)
+		c.Assert(hashes, DeepEquals, []plumbing.Hash{valid})
+
+		_, err = o.EncodedObject(plumbing.AnyObject, orphaned)
+		c.Assert(err, Equals, plumbing.ErrObjectNotFound)
+
+		iter, err := o.IterEncodedObjects(plumbing.AnyObject)
+		c.Assert(err, IsNil)
+		var count int32
+		err = iter.ForEach(func(plumbing.EncodedObject) error {
+			count++
+			return nil
+		})
+		c.Assert(err, IsNil)
+		c.Assert(count, Equals, f.ObjectsCount)
+
+		w, err := o.PackfileWriter()
+		c.Assert(err, IsNil)
+		_, err = io.Copy(w, orphan.Packfile())
+		c.Assert(err, IsNil)
+		c.Assert(w.Close(), IsNil)
+
+		obj, err = o.EncodedObject(plumbing.AnyObject, orphaned)
+		c.Assert(err, IsNil)
+		c.Assert(obj.Hash(), Equals, orphaned)
+	}
+}
+
+func (s *FsSuite) TestIterPackCompletedAfterIndexLoad(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	late := fixtures.ByTag("packfile").ByTag("standalone").One()
+	orphaned := plumbing.NewHash("a771b1e94141480861332fd0e4684d33071306c6")
+
+	fs := f.DotGit()
+	packDir := filepath.Join(fs.Root(), "objects", "pack")
+	copyFile(c, packDir, fmt.Sprintf("pack-%s.pack", late.PackfileHash), late.Packfile())
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+	c.Assert(o.HasEncodedObject(orphaned), Equals, plumbing.ErrObjectNotFound)
+	c.Assert(o.HasEncodedObject(plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")), IsNil)
+
+	copyFile(c, packDir, fmt.Sprintf("pack-%s.idx", late.PackfileHash), late.Idx())
+	iter, err := o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	c.Assert(countObjects(c, iter), Equals, int64(f.ObjectsCount))
+	c.Assert(o.index, HasLen, 1)
+	_, err = o.EncodedObject(plumbing.AnyObject, orphaned)
+	c.Assert(err, Equals, plumbing.ErrObjectNotFound)
+
+	iter, err = o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	o.Reindex()
+	c.Assert(countObjects(c, iter), Equals, int64(f.ObjectsCount))
+
+	_, err = o.EncodedObject(plumbing.AnyObject, orphaned)
+	c.Assert(err, IsNil)
+	lateCount, err := o.index[plumbing.NewHash(late.PackfileHash)].Count()
+	c.Assert(err, IsNil)
+	iter, err = o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	c.Assert(countObjects(c, iter), Equals, int64(f.ObjectsCount)+lateCount)
+}
+
+func (s *FsSuite) TestIterPackWrittenAfterBuild(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	written := fixtures.ByTag("packfile").ByTag("standalone").One()
+	o := NewObjectStorage(dotgit.New(f.DotGit()), cache.NewObjectLRUDefault())
+
+	before, err := o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+
+	w, err := o.PackfileWriter()
+	c.Assert(err, IsNil)
+	_, err = io.Copy(w, written.Packfile())
+	c.Assert(err, IsNil)
+	c.Assert(w.Close(), IsNil)
+
+	c.Assert(countObjects(c, before), Equals, int64(f.ObjectsCount))
+
+	writtenCount, err := o.index[plumbing.NewHash(written.PackfileHash)].Count()
+	c.Assert(err, IsNil)
+	after, err := o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	c.Assert(countObjects(c, after), Equals, int64(f.ObjectsCount)+writtenCount)
+}
+
+func (s *FsSuite) TestDeleteOldObjectPackAndIndex(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	o := NewObjectStorage(dotgit.New(f.DotGit()), cache.NewObjectLRUDefault())
+	pack := plumbing.NewHash(f.PackfileHash)
+	valid := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+
+	_, err := o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, IsNil)
+
+	c.Assert(o.DeleteOldObjectPackAndIndex(pack, time.Unix(0, 1)), IsNil)
+	_, err = o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, IsNil)
+
+	c.Assert(o.DeleteOldObjectPackAndIndex(pack, time.Time{}), IsNil)
+	_, err = o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, Equals, plumbing.ErrObjectNotFound)
+}
+
+func (s *FsSuite) TestDeleteOldObjectPackAndIndexIdxRemovalFails(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	fs := f.DotGit()
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+	valid := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+
+	_, err := o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, IsNil)
+
+	idxPath := fmt.Sprintf("objects/pack/pack-%s.idx", f.PackfileHash)
+	c.Assert(fs.Remove(idxPath), IsNil)
+	c.Assert(util.WriteFile(fs, fs.Join(idxPath, "file"), nil, 0o600), IsNil)
+
+	c.Assert(o.DeleteOldObjectPackAndIndex(plumbing.NewHash(f.PackfileHash), time.Time{}), NotNil)
+	_, err = o.EncodedObject(plumbing.AnyObject, valid)
+	c.Assert(err, Equals, plumbing.ErrObjectNotFound)
+
+	iter, err := o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	c.Assert(countObjects(c, iter), Equals, int64(0))
+}
+
+func (s *FsSuite) TestIterAfterFailedPackWrite(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	written := fixtures.ByTag("packfile").ByTag("standalone").One()
+	fs := f.DotGit()
+	o := NewObjectStorage(dotgit.New(fs), cache.NewObjectLRUDefault())
+	c.Assert(fs.MkdirAll(fmt.Sprintf("objects/pack/pack-%s.idx", written.PackfileHash), 0o755), IsNil)
+
+	w, err := o.PackfileWriter()
+	c.Assert(err, IsNil)
+	_, err = io.Copy(w, written.Packfile())
+	c.Assert(err, IsNil)
+	c.Assert(w.Close(), NotNil)
+
+	_, err = o.EncodedObject(plumbing.AnyObject, plumbing.NewHash("a771b1e94141480861332fd0e4684d33071306c6"))
+	c.Assert(err, Equals, plumbing.ErrObjectNotFound)
+
+	iter, err := o.IterEncodedObjects(plumbing.AnyObject)
+	c.Assert(err, IsNil)
+	c.Assert(countObjects(c, iter), Equals, int64(f.ObjectsCount))
 }
 
 func (s *FsSuite) TestGetFromPackfileKeepDescriptors(c *C) {
@@ -536,6 +742,18 @@ func (s *FsSuite) TestPackfileIter(c *C) {
 			}
 		}
 	})
+}
+
+func countObjects(c *C, iter interface {
+	ForEach(func(plumbing.EncodedObject) error) error
+}) int64 {
+	var count int64
+	err := iter.ForEach(func(plumbing.EncodedObject) error {
+		count++
+		return nil
+	})
+	c.Assert(err, IsNil)
+	return count
 }
 
 func copyFile(c *C, dstDir, dstFilename string, srcFile billy.File) {
