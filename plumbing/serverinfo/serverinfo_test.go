@@ -7,12 +7,15 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/memfs"
+	"github.com/go-git/go-billy/v5/util"
 	fixtures "github.com/go-git/go-git-fixtures/v4"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage"
+	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/memory"
 	. "gopkg.in/check.v1"
 )
@@ -183,4 +186,18 @@ func (s *ServerInfoSuite) TestUpdateServerInfoBasicChange(c *C) {
 
 	assertInfoRefs(c, st, fs)
 	assertObjectPacks(c, st, fs)
+}
+
+func (s *ServerInfoSuite) TestUpdateServerInfoPackWithoutIdx(c *C) {
+	f := fixtures.Basic().ByTag(".git").One()
+	dot := f.DotGit()
+	c.Assert(util.WriteFile(dot, "objects/pack/pack-1111111111111111111111111111111111111111.pack", nil, 0o666), IsNil)
+
+	fs := memfs.New()
+	err := UpdateServerInfo(filesystem.NewStorage(dot, cache.NewObjectLRUDefault()), fs)
+	c.Assert(err, IsNil)
+
+	bts, err := util.ReadFile(fs, "objects/info/packs")
+	c.Assert(err, IsNil)
+	c.Assert(string(bts), Equals, "P pack-"+f.PackfileHash+".pack\n\n")
 }
